@@ -1,5 +1,5 @@
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from telegram import Update
@@ -9,14 +9,16 @@ from handlers import ChatCommandHandler
 
 logger = logging.getLogger(__name__)
 
-now = datetime.now()
-year = now.year
-if now.month < 12:
-    year -= 1
+AOC_LEADERBOARD_ID = 458538
 
-AOC_LEADERBOARD_LINK = (
-    f"https://adventofcode.com/{year}/leaderboard/private/view/458538"
-)
+
+def get_aoc_leaderboard_link(now: datetime | None = None) -> str:
+    current = now or datetime.now(timezone.utc)
+    year = current.year if current.month >= 12 else current.year - 1
+    return (
+        f"https://adventofcode.com/{year}/leaderboard/private/view/"
+        f"{AOC_LEADERBOARD_ID}"
+    )
 
 
 App = Application[Any, Any, Any, Any, Any, Any]
@@ -28,10 +30,11 @@ def add_tree(app: App, handlers_group: int):
 
 
 async def tree(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    leaderboard_link = get_aoc_leaderboard_link()
     text = (
         f"🎄🎄🎄 Присоединяйся к ежегодному решению елки! 🎄🎄🎄 \n"
         f"👉👉👉 https://adventofcode.com/ 👈👈👈 \n"
-        f"😼😼😼 VLDC leaderboard: {AOC_LEADERBOARD_LINK} \n"
+        f"😼😼😼 VLDC leaderboard: {leaderboard_link} \n"
         f"Join Code: `458538-e2a0698b`"
     )
 
