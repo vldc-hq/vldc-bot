@@ -11,10 +11,24 @@ import requests
 os.environ.setdefault("TOKEN", "test-token")
 os.environ.setdefault("GEMINI_API_KEY", "test-key")
 
-from skills import aoc_mode  # noqa: E402  # pylint: disable=wrong-import-position
+from skills import aoc_mode, tree  # noqa: E402  # pylint: disable=wrong-import-position
 
 
 class AocScheduleAndTimeTest(TestCase):
+    def test_tree_leaderboard_link_updates_in_runtime(self):
+        self.assertEqual(
+            tree.get_aoc_leaderboard_link(
+                datetime(2026, 11, 30, 23, 59, tzinfo=timezone.utc)
+            ),
+            "https://adventofcode.com/2025/leaderboard/private/view/458538",
+        )
+        self.assertEqual(
+            tree.get_aoc_leaderboard_link(
+                datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
+            ),
+            "https://adventofcode.com/2026/leaderboard/private/view/458538",
+        )
+
     def test_runtime_endpoint_and_start_time(self):
         self.assertEqual(
             aoc_mode.get_aoc_endpoint(2025),
