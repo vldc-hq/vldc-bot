@@ -398,24 +398,21 @@ class BotDB:
         self.execute("DELETE FROM aoc")
 
     # --- Kiskis ---
-    def kiskis_register_attempt(self, chat_id: int, user_id: int, now: float) -> int:
-        with self._get_conn() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT * FROM kiskis_streaks WHERE chat_id=?", (chat_id,)
-            ).fetchone()
-            attempts = 1
-            if (
-                row
-                and row["user_id"] == user_id
-                and now - row["last_attempt"] < KISKIS_DAY
-            ):
-                attempts = min(3, row["attempts"] + 1)
-            conn.execute(
-                "INSERT OR REPLACE INTO kiskis_streaks VALUES (?, ?, ?, ?)",
-                (chat_id, user_id, attempts, now),
-            )
-            return attempts
+    @staticmethod
+    def _kiskis_register_attempt(
+        conn: sqlite3.Connection, chat_id: int, user_id: int, now: float
+    ) -> int:
+        row = conn.execute(
+            "SELECT * FROM kiskis_streaks WHERE chat_id=?", (chat_id,)
+        ).fetchone()
+        attempts = 1
+        if row and row["user_id"] == user_id and now - row["last_attempt"] < KISKIS_DAY:
+            attempts = min(3, row["attempts"] + 1)
+        conn.execute(
+            "INSERT OR REPLACE INTO kiskis_streaks VALUES (?, ?, ?, ?)",
+            (chat_id, user_id, attempts, now),
+        )
+        return attempts
 
     def kiskis_players(self, chat_id: int, except_user: int) -> list[dict[str, Any]]:
         return [
@@ -446,28 +443,35 @@ class BotDB:
         *,
         reward: dict[str, Any] | None = None,
         food: dict[str, Any] | None = None,
-    ) -> tuple[str, float]:
+    ) -> tuple[str, float, int]:
+        """Return the call status, cooldown remaining, and counted streak."""
         with self._get_conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT last_call FROM kiskis_users WHERE user_id=?", (meta["id"],)
+            user_id = meta["id"]
+            personal = conn.execute(
+                "SELECT last_call FROM kiskis_users WHERE user_id=?", (user_id,)
             ).fetchone()
-            if row and now < row[0] + KISKIS_DAY:
-                return "personal", row[0] + KISKIS_DAY - now
-            row = conn.execute(
-                "SELECT last_call FROM kiskis_chats WHERE chat_id=?", (chat_id,)
-            ).fetchone()
-            if row and now < row[0] + KISKIS_CHAT_PAUSE:
-                return "chat", row[0] + KISKIS_CHAT_PAUSE - now
+            remaining = personal[0] + KISKIS_DAY - now if personal else 0
+            if remaining <= 0:
+                shared = conn.execute(
+                    "SELECT last_call FROM kiskis_chats WHERE chat_id=?", (chat_id,)
+                ).fetchone()
+                if shared and now < shared[0] + KISKIS_CHAT_PAUSE:
+                    return "chat", shared[0] + KISKIS_CHAT_PAUSE - now, 0
+            attempts = self._kiskis_register_attempt(conn, chat_id, user_id, now)
+            if attempts >= 3:
+                return "hiss", 0, attempts
+            if remaining > 0:
+                return "personal", remaining, attempts
             conn.execute(
-                "INSERT OR REPLACE INTO kiskis_users VALUES (?, ?)", (meta["id"], now)
+                "INSERT OR REPLACE INTO kiskis_users VALUES (?, ?)", (user_id, now)
             )
             conn.execute(
                 "INSERT OR REPLACE INTO kiskis_chats VALUES (?, ?)", (chat_id, now)
             )
             conn.execute(
                 "INSERT OR REPLACE INTO kiskis_players VALUES (?, ?, ?)",
-                (chat_id, meta["id"], json.dumps(meta)),
+                (chat_id, user_id, json.dumps(meta)),
             )
             if reward is not None:
                 self._add_kiskis_reward(conn, reward)
@@ -479,14 +483,14 @@ class BotDB:
                     (
                         food["token"],
                         chat_id,
-                        meta["id"],
+                        user_id,
                         json.dumps(meta),
                         food["preferred"],
                         now + KISKIS_FOOD_TIMEOUT,
                         food["command_id"],
                     ),
                 )
-            return "ok", 0
+            return "ok", 0, attempts
 
     def kiskis_bind_food(self, token: str, message_id: int) -> None:
         self.execute(

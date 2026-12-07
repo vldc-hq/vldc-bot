@@ -60,21 +60,21 @@ def test_persistent_personal_and_chat_cooldowns(store: BotDB):
 
 
 def test_streak_persistence_reset_and_chat_isolation(store: BotDB):
-    assert store.kiskis_register_attempt(-1, 1, NOW) == 1
-    assert store.kiskis_register_attempt(-1, 1, NOW + 1) == 2
+    alice = ALICE.to_dict()
+    assert store.kiskis_claim(-1, alice, NOW)[2] == 1
+    assert store.kiskis_claim(-1, alice, NOW + 1)[2] == 2
     reopened = BotDB(store.db_path)
-    assert reopened.kiskis_register_attempt(-1, 1, NOW + 2) == 3
-    assert reopened.kiskis_register_attempt(-1, 1, NOW + 3) == 3
-    assert reopened.kiskis_register_attempt(-2, 1, NOW + 4) == 1
-    assert reopened.kiskis_register_attempt(-1, 2, NOW + 5) == 1
-    assert reopened.kiskis_register_attempt(-1, 1, NOW + 6) == 1
-    assert reopened.kiskis_register_attempt(-1, 1, NOW + 6 + DAY) == 1
+    assert reopened.kiskis_claim(-1, alice, NOW + 2)[2] == 3
+    assert reopened.kiskis_claim(-1, alice, NOW + 3)[2] == 3
+    assert reopened.kiskis_claim(-2, alice, NOW + 4)[2] == 1
+    assert reopened.kiskis_claim(-1, BOB.to_dict(), NOW + 60)[2] == 1
+    assert reopened.kiskis_claim(-1, alice, NOW + 61)[2] == 1
+    assert reopened.kiskis_claim(-1, alice, NOW + 61 + DAY)[2] == 1
 
 
-def test_shared_pause_preserves_attempt_but_not_spam_immunity(store: BotDB):
-    store.kiskis_claim(-1, BOB.to_dict(), NOW)
+def test_shared_pause_leaves_attempt_and_streak_untouched(store: BotDB):
+    assert store.kiskis_claim(-1, BOB.to_dict(), NOW)[0] == "ok"
     context = make_context()
-    context.bot.get_chat_member.return_value = SimpleNamespace(status="member")
     command = SimpleNamespace(message_id=10, sender_chat=None, reply_text=AsyncMock())
     update = cast(
         Any,
@@ -84,18 +84,23 @@ def test_shared_pause_preserves_attempt_but_not_spam_immunity(store: BotDB):
     )
     with (
         patch("skills.kiskis.random.choices", return_value=["ignore"]),
-        patch("skills.kiskis.time.time", return_value=NOW + 20),
+        patch("skills.kiskis.time.time", return_value=NOW + 20) as clock,
         patch("skills.kiskis.cleanup_queue_update"),
     ):
+        for _ in range(3):
+            asyncio.run(kiskis(update, context))
+            text = command.reply_text.await_args.args[0]
+            assert "Подожди 40 сек." in text
+            assert "зашиплю" not in text
+        streak = store.fetchone("SELECT user_id FROM kiskis_streaks")
+        assert streak and streak[0] == BOB.id
+        clock.return_value = NOW + 60
         asyncio.run(kiskis(update, context))
-        assert "Подожди 40 сек." in command.reply_text.await_args.args[0]
-        asyncio.run(kiskis(update, context))
-        assert "зашиплю" in command.reply_text.await_args.args[0]
-        context.bot.restrict_chat_member.assert_not_awaited()
-        asyncio.run(kiskis(update, context))
-        assert "Ш-ш-ш" in command.reply_text.await_args.args[0]
-    context.bot.restrict_chat_member.assert_awaited_once()
-    assert store.kiskis_claim(-1, ALICE.to_dict(), NOW + 60)[0] == "ok"
+        assert "На этом всё." in command.reply_text.await_args.args[0]
+        assert "зашиплю" not in command.reply_text.await_args.args[0]
+    context.bot.restrict_chat_member.assert_not_awaited()
+    row = store.fetchone("SELECT last_call FROM kiskis_users WHERE user_id=1")
+    assert row and row[0] == NOW + 60
 
 
 def test_third_call_hisses_without_reward_or_daily_claim(store: BotDB):
@@ -111,7 +116,7 @@ def test_third_call_hisses_without_reward_or_daily_claim(store: BotDB):
         ),
     )
     with (
-        patch("skills.kiskis.random.choices", return_value=["ignore"]) as choose,
+        patch("skills.kiskis.random.choices", return_value=["ignore"]),
         patch("skills.kiskis.time.time", return_value=NOW),
         patch("skills.kiskis.cleanup_queue_update") as cleanup,
     ):
@@ -120,7 +125,6 @@ def test_third_call_hisses_without_reward_or_daily_claim(store: BotDB):
         assert "зашиплю" in command.reply_text.await_args.args[0]
         context.bot.restrict_chat_member.assert_not_awaited()
         asyncio.run(kiskis(update, context))
-        assert choose.call_count == 2
         assert "Ш-ш-ш" in command.reply_text.await_args.args[0]
         assert cleanup.call_args.args[-1] == 120
     context.bot.restrict_chat_member.assert_awaited_once()
@@ -128,6 +132,17 @@ def test_third_call_hisses_without_reward_or_daily_claim(store: BotDB):
         context.bot.restrict_chat_member.await_args.kwargs["until_date"].timestamp()
         == NOW + 300
     )
+    assert balance(store) is None
+    row = store.fetchone("SELECT last_call FROM kiskis_users WHERE user_id=1")
+    assert row and row[0] == NOW
+
+
+def test_hiss_does_not_consume_a_new_daily_attempt(store: BotDB):
+    alice = ALICE.to_dict()
+    assert store.kiskis_claim(-1, alice, NOW)[0] == "ok"
+    assert store.kiskis_claim(-1, alice, NOW + DAY - 1)[0] == "personal"
+    status, _, attempts = store.kiskis_claim(-1, alice, NOW + DAY, reward=alice)
+    assert (status, attempts) == ("hiss", 3)
     assert balance(store) is None
     row = store.fetchone("SELECT last_call FROM kiskis_users WHERE user_id=1")
     assert row and row[0] == NOW
@@ -358,8 +373,8 @@ def test_two_timeouts_return_unknown_even_if_notice_fails(store: BotDB):
     "role,reason", [("administrator", "админов"), ("creator", "владельца")]
 )
 def test_hiss_precedes_separate_admin_explanation(store: BotDB, role: str, reason: str):
-    store.kiskis_register_attempt(-1, ALICE.id, NOW)
-    store.kiskis_register_attempt(-1, ALICE.id, NOW)
+    store.kiskis_claim(-1, ALICE.to_dict(), NOW)
+    store.kiskis_claim(-1, ALICE.to_dict(), NOW)
     context = make_context()
     context.bot.get_chat_member.return_value = SimpleNamespace(status=role)
     command = SimpleNamespace(message_id=10, sender_chat=None, reply_text=AsyncMock())

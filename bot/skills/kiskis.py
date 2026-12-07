@@ -187,12 +187,6 @@ async def kiskis(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     if command.sender_chat is not None:
         return
-    attempts = db.kiskis_register_attempt(chat.id, user.id, time.time())
-    if attempts >= 3:
-        result = await command.reply_text(outcome_text(user, "hiss"), parse_mode="HTML")
-        cleanup_queue_update(get_job_queue(context), command, result, CLEANUP_SECONDS)
-        await apply_outcome(context, chat.id, user, "hiss")
-        return
     players = db.kiskis_players(chat.id, user.id)
     # Only previous /kiskis players in this chat are eligible for a gift.
     outcomes = [key for key in WEIGHTS if key != "other" or players]
@@ -222,20 +216,22 @@ async def kiskis(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         else None
     )
     now = time.time()
-    status, remaining = db.kiskis_claim(
+    status, remaining, attempts = db.kiskis_claim(
         chat.id,
         user.to_dict(),
         now,
         reward=user.to_dict() if outcome == "lick" else recipient,
         food=food,
     )
+    if status == "hiss":
+        outcome = status
     markup = None
     logger.info(
         "kiskis chat=%s user=%s status=%s outcome=%s",
         chat.id,
         user.id,
         status,
-        outcome if status == "ok" else "cooldown",
+        outcome if status in ("ok", "hiss") else "cooldown",
     )
     if status == "personal":
         text = (
@@ -251,7 +247,7 @@ async def kiskis(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     else:
         other = User.de_json(recipient, context.bot) if recipient else None
         text = outcome_text(user, outcome, other.mention_html() if other else "")
-        if food:
+        if status == "ok" and food:
             markup = InlineKeyboardMarkup(
                 [
                     [
@@ -279,7 +275,7 @@ async def kiskis(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         db.kiskis_bind_food(token, result.message_id)
     else:
         cleanup_queue_update(queue, command, result, CLEANUP_SECONDS)
-    if status == "ok":
+    if status in ("ok", "hiss"):
         await apply_outcome(context, chat.id, user, outcome)
 
 

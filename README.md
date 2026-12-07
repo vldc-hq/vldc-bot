@@ -57,10 +57,10 @@ There is also a one-minute chat cooldown. Hitting that cooldown does not
 consume the caller's daily attempt. Personal cooldowns apply across chats.
 The third consecutive call from the same user in a chat causes a five-minute
 mute without hussar credit, including calls rejected by the personal cooldown.
-Calls rejected by the shared chat pause also count toward this streak.
-The second
-call warns about this. Another caller or 24 hours without calls resets the
-streak; restarting the bot does not. Further calls in that streak also hiss.
+Calls rejected by the shared chat pause leave the streak unchanged.
+The second counted call warns about this. A counted call from another player
+or 24 hours since the last counted call resets the streak. The streak survives
+restarts. Further counted calls in that streak also hiss.
 Cooldowns and pending food choices survive restarts in the configured SQLite
 database. Gifts go to another previous `/kiskis` player in the same chat.
 Food must be chosen by the caller within two minutes, once only.
