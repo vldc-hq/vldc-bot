@@ -2,16 +2,18 @@ import logging
 import os
 import re
 from datetime import datetime, timedelta
+from math import ceil
 from random import randint
 from tempfile import gettempdir
 from threading import Lock
+from time import time
 from typing import List, Optional, Tuple, Mapping, Any, IO, TypedDict, cast
 from uuid import uuid4
 
 from PIL import Image, ImageDraw, ImageFont
-from telegram import Update, User, Message
-from telegram.constants import ChatMemberStatus
-from telegram.error import BadRequest
+from telegram import Chat, Update, User, Message
+from telegram.constants import ChatMemberStatus, ChatType
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     CommandHandler,
     MessageHandler,
@@ -24,7 +26,7 @@ from db.sqlite import db
 from handlers import ChatCommandHandler
 from mode import cleanup_queue_update
 from skills.mute import mute_user_for_time
-from permissions import is_admin
+from permissions import ADMIN_STATUSES, is_admin
 from typing_utils import App, get_job_queue
 
 logger = logging.getLogger(__name__)
@@ -396,10 +398,45 @@ async def show_active_hussars(
     )
 
 
+async def _handle_lethal_roll(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    chat: Chat,
+    user: User,
+    minutes: int,
+) -> Message:
+    if chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+        try:
+            member = await context.bot.get_chat_member(chat.id, user.id)
+        except TelegramError as err:
+            logger.warning("roll could not check membership for %s: %s", user.id, err)
+            db.hussar_dead(user.id, 0)
+            return await context.bot.send_message(
+                chat.id, f"😿 {user.full_name}, попадание. Нян не смог проверить права."
+            )
+        if member.status in ADMIN_STATUSES:
+            now = int(time())
+            expires_at = db.set_roll_fools(chat.id, user.id, now + minutes * 60)
+            hours = ceil((expires_at - now) / 3600)
+            db.hussar_dead(user.id, 0)
+            return await context.bot.send_message(
+                chat.id,
+                f"😼 {user.full_name}, Нян уронил твой русский за диван. "
+                f"Следующие {hours} ч будешь мяукать с акцентом.",
+            )
+    result = await context.bot.send_message(
+        chat.id, f"💥 boom! {user.full_name} 😵 [{minutes // 60}h mute]"
+    )
+    await mute_user_for_time(update, context, user, timedelta(minutes=minutes))
+    db.hussar_dead(user.id, minutes)
+    return result
+
+
 async def roll(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.message is None:
         return
-    if update.effective_chat is None:
+    chat = update.effective_chat
+    if chat is None:
         return
 
     user: User | None = update.effective_user
@@ -422,24 +459,16 @@ async def roll(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
     if is_shot:
-        # todo: https://github.com/vldc-hq/vldc-bot/issues/93
-        #  if bot can't restrict user, user should be passed into towel-mode like state
-
-        mute_min = get_mute_minutes(shots_remained)
-        result = await context.bot.send_message(
-            update.effective_chat.id,
-            f"💥 boom! {user.full_name} 😵 [{mute_min // 60}h mute]",
+        result = await _handle_lethal_roll(
+            update, context, chat, user, get_mute_minutes(shots_remained)
         )
-
-        await mute_user_for_time(update, context, user, timedelta(minutes=mute_min))
-        db.hussar_dead(user.id, mute_min)
     else:
 
         # lucky one
         db.hussar_miss(user.id)
 
         result = await context.bot.send_message(
-            update.effective_chat.id,
+            chat.id,
             f"{user.full_name}: {get_miss_string(shots_remained)}",
         )
 

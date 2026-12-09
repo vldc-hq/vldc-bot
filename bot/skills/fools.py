@@ -1,10 +1,14 @@
 import logging
 import os
+from asyncio import to_thread
+from time import time
 from typing import Any, Callable, cast
-from telegram import Update, User
+from telegram import Message, Update, User
+from telegram.constants import MessageLimit
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import MessageHandler, ContextTypes, filters
 
+from db.sqlite import db
 from tg_filters import group_chat_filter
 from mode import Mode, OFF
 from typing_utils import App
@@ -21,7 +25,7 @@ mode = Mode(mode_name="fools_mode", default=OFF)
 
 
 @mode.add
-def add_fools_mode(app: App, handlers_group: int):
+def _add_global_fools_mode(app: App, handlers_group: int) -> None:
     if translate is None:
         logger.warning("fools mode disabled: google translate not available")
         return
@@ -36,6 +40,67 @@ def add_fools_mode(app: App, handlers_group: int):
         ),
         group=handlers_group,
     )
+
+
+class _RollFoolsFilter(filters.MessageFilter):
+    def filter(self, message: Message) -> bool:
+        user = message.from_user
+        return (
+            user is not None
+            and not user.is_bot
+            and message.sender_chat is None
+            and db.is_roll_fools_active(message.chat_id, user.id, int(time()))
+        )
+
+
+def add_fools_mode(app: App, handlers_group: int) -> None:
+    _add_global_fools_mode(app, handlers_group)
+    if translate is None:
+        return
+    # The global handler is appended to the same group when enabled.
+    # PTB runs the first matching handler, so each message is translated once.
+    app.add_handler(
+        MessageHandler(
+            filters.UpdateType.MESSAGE
+            & filters.ChatType.GROUPS
+            & filters.TEXT
+            & ~filters.COMMAND
+            & _RollFoolsFilter(),
+            _translate_roll_fools,
+            block=False,
+        ),
+        group=handlers_group,
+    )
+
+
+def _fools_style(user: User) -> tuple[str, str]:
+    if user.name == "@KittyHawk1":
+        return "he", "🧘‍♂️"
+    magia_nombro = sum(ord(c) for c in user.full_name)
+    lingvoj = ["ro", "uk", "sr", "sk", "sl", "uz", "bg", "mn", "kk"]
+    return lingvoj[magia_nombro % len(lingvoj)], chr(ord("😀") + magia_nombro % 75)
+
+
+async def _translate_roll_fools(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    message, user = update.message, update.effective_user
+    if message is None or user is None or not message.text:
+        return
+    lingvo, emoji = _fools_style(user)
+    try:
+        translated = await to_thread(traduki, message.text, lingvo)
+    except Exception as err:  # pylint: disable=broad-exception-caught
+        logger.warning("roll fools translation failed: %s", err)
+        return
+    text = f"{emoji} {user.full_name}: {translated}"
+    if not translated.strip() or len(text) > MessageLimit.MAX_TEXT_LENGTH:
+        return
+    try:
+        await message.delete()
+        await message.reply_text(text, do_quote=False, parse_mode=None)
+    except TelegramError as err:
+        logger.info("roll fools could not replace original: %s", err)
 
 
 async def mesaĝa_traduko(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -54,13 +119,7 @@ async def mesaĝa_traduko(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.info("can't delete msg: %s", err)
 
     # akiri avataron kaj lingvon por uzanto kiel Jedajo
-    magia_nombro = sum([ord(c) for c in user.full_name])
-    lingvoj = ["ro", "uk", "sr", "sk", "sl", "uz", "bg", "mn", "kk"]
-    lingvo = lingvoj[magia_nombro % len(lingvoj)]
-    emoji = chr(ord("😀") + magia_nombro % 75)
-    if user.name == "@KittyHawk1":
-        lingvo = "he"
-        emoji = "🧘‍♂️"
+    lingvo, emoji = _fools_style(user)
     try:
         translated = traduki(text, lingvo)
     except Exception as err:  # pylint: disable=broad-except
