@@ -57,6 +57,14 @@ class BotDB:
                     datetime DATETIME
                 )
             """)
+            # Voteban Targets
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS voteban_targets (
+                    user_id INTEGER PRIMARY KEY,
+                    "by" INTEGER,
+                    datetime DATETIME
+                )
+            """)
             # Buktopuha Players
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS buktopuha_players (
@@ -161,6 +169,20 @@ class BotDB:
     def is_user_trusted(self, user_id: int | str) -> bool:
         row = self.fetchone("SELECT 1 FROM trusted_users WHERE user_id = ?", (user_id,))
         return row is not None
+
+    # --- Voteban ---
+    def has_voteban_target(self, user_id: int) -> bool:
+        row = self.fetchone(
+            "SELECT 1 FROM voteban_targets WHERE user_id = ?", (user_id,)
+        )
+        return row is not None
+
+    def add_voteban_target(self, user_id: int, by_user_id: int) -> None:
+        self.execute(
+            'INSERT OR IGNORE INTO voteban_targets (user_id, "by", datetime) '
+            "VALUES (?, ?, ?)",
+            (user_id, by_user_id, datetime.now()),
+        )
 
     # --- Buktopuha ---
     def get_all_buktopuha_players(self) -> List[Dict[str, Any]]:

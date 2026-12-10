@@ -17,6 +17,7 @@ The official [VLDC](https://vldc.org) telegram group bot.
 * 🔫 roll –  life is so cruel... isn't it?
 * ⚔️ banme –  commit sudoku
 * 🔪 ban –  ban! ban! ban!
+* ⚖️ voteban –  put the ban to a vote!
 * 🎄 tree –  advent of code time!
 * ⛔🤬 coc –  VLDC/GDG VL Code of Conduct
 * 🛠 more than 70k? –  try to hire!
@@ -84,6 +85,15 @@ Normal 24-hour/one-minute cooldowns apply in the live test too.
 Automated coverage exercises every outcome, reward accounting, concurrent
 claims, food callbacks, restart recovery and cleanup scheduling:
 `PYTHONPATH=./bot SQLITE_DB_PATH=:memory: uv run pytest bot/tests/kiskis_test.py`.
+
+## Vote ban: `/voteban [duration]`
+
+Reply to a message with `/voteban` to start a non-anonymous poll. Members vote
+to ban or spare the target; when `VOTEBAN_VOTES` members vote to ban, the bot
+bans the target for the duration. The duration comes from the command argument
+(`/voteban 2h`, `/voteban 7d`) or `VOTEBAN_DURATION`, clamped to one minute –
+365 days. The poll closes after five minutes. The first vote ever started
+against a user plays the Counter-Strike vote voice.
 
 ## Local venv (no Docker)
 
