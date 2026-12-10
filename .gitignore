@@ -86,6 +86,11 @@ celerybeat-schedule
 
 # Isolated local bot databases and test artifacts
 .local-test/
+bot.db
+
+# macOS metadata
+.DS_Store
+._*
 .venv
 env/
 venv/

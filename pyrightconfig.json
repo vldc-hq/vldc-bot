@@ -2,5 +2,10 @@
   "pythonVersion": "3.14",
   "typeCheckingMode": "strict",
   "reportMissingTypeStubs": "none",
-  "extraPaths": ["./bot"]
+  "extraPaths": [
+    "./bot"
+  ],
+  "exclude": [
+    "bot/spam_detector/training"
+  ]
 }
