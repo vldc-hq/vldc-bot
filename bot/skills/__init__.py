@@ -32,9 +32,10 @@ from skills.trusted_mode import add_trusted_mode
 from skills.uwu import add_uwu
 from skills.buktopuha import add_buktopuha
 from skills.chat import add_chat_mode
+from skills.spam_detector import add_spam_detector
 
 logger = logging.getLogger(__name__)
-VERSION = "0.16.0"
+VERSION = "0.17.0"
 
 
 class Skill(TypedDict):
@@ -111,6 +112,7 @@ skills: List[Skill] = [
     _make_skill(add_smile_mode, "😼 smile mode", " allow only stickers in the chat"),
     _make_skill(add_since_mode, "🛠 since mode", " under construction"),
     _make_skill(add_towel_mode, "🧼 towel mode", " anti bot"),
+    _make_skill(add_spam_detector, "🛡 spam detector", " local model + jev fallback"),
     _make_skill(add_fools_mode, "🙃 fools mode", " what? not again!"),
     _make_skill(add_nastya_mode, "🤫 nastya mode", " stop. just stop"),
     _make_skill(add_chat_mode, "😼 chat", " chat"),
@@ -142,6 +144,13 @@ commands_list: List[Tuple[str, str]] = [
     ("longest", "size doesn't matter, or is it?"),
     ("buktopuha", "let's play a game 🤡"),
     ("znatoki", "top BuKToPuHa players"),
+    ("spam_detector", "spam detector status"),
+    ("spam_detector_model", "use local spam model"),
+    ("spam_detector_jev", "use Jev fallback"),
+    ("spam_detector_off", "disable spam checks"),
+    ("spam_ban", "real ban status"),
+    ("spam_ban_on", "enable real bans"),
+    ("spam_ban_off", "disable real bans"),
 ]
 
 

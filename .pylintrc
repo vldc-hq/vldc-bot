@@ -1,4 +1,5 @@
 [MASTER]
+ignore-paths=^bot/spam_detector/training/.*$
 init-hook='import sys; sys.path.append("./bot")'
 
 [MESSAGES CONTROL]

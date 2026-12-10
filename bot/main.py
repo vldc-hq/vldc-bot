@@ -70,7 +70,15 @@ def main():
         skill["add_handlers"](application, handler_group)
 
     # let's go dude
-    application.run_polling(bootstrap_retries=-1)
+    application.run_polling(
+        bootstrap_retries=-1,
+        allowed_updates=[
+            "message",
+            "edited_message",
+            "callback_query",
+            "chat_member",
+        ],
+    )
 
 
 if __name__ == "__main__":
