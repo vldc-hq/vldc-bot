@@ -1,14 +1,30 @@
-import os
+import asyncio
+import base64
 import logging
-from datetime import datetime
+import os
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from random import choice
-from typing import Dict, Any, Optional, Tuple, cast
+from typing import Any, Dict, Literal, Optional, Tuple, cast
 
 import openai
 from google import genai
 from google.genai import decisions as genai_decisions, types as genai_types
-from telegram import Update, User, InlineKeyboardMarkup, InlineKeyboardButton
-from telegram.error import BadRequest, TelegramError
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    Update,
+    User,
+)
+from telegram.error import (
+    BadRequest,
+    Forbidden,
+    NetworkError,
+    RetryAfter,
+    TelegramError,
+    TimedOut,
+)
 from telegram.ext import (
     MessageHandler,
     ContextTypes,
@@ -30,6 +46,41 @@ DECISION_API_VERSION = "v1beta"
 PROFILE_SPAM_THRESHOLD = 0.85
 BIO_VALID_THRESHOLD = 0.6
 MESSAGE_SPAM_THRESHOLD = 0.8
+BAN_MAX_RETRIES = 5
+BAN_RETRY_BASE_DELAY = 1.0
+BAN_RETRY_MAX_DELAY = 30.0
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+
+SupportedImageMimeType = Literal[
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/heic",
+    "image/heif",
+    "image/gif",
+    "image/bmp",
+    "image/tiff",
+]
+
+SUPPORTED_IMAGE_MIME_TYPES: Dict[str, SupportedImageMimeType] = {
+    "image/png": "image/png",
+    "image/jpeg": "image/jpeg",
+    "image/jpg": "image/jpeg",
+    "image/webp": "image/webp",
+    "image/heic": "image/heic",
+    "image/heif": "image/heif",
+    "image/gif": "image/gif",
+    "image/bmp": "image/bmp",
+    "image/tiff": "image/tiff",
+}
+
+
+@dataclass(frozen=True)
+class ImageAttachment:
+    data: bytes
+    mime_type: SupportedImageMimeType
+    file_id: str
+
 
 I_AM_BOT = [
     "I am a bot!",
@@ -87,28 +138,34 @@ BIO_VALID_FALSE_DESC = (
 MESSAGE_SPAM_INSTRUCTIONS = (
     "You are a spam-fighting moderator for a Russian-speaking software "
     "development community chat (VLDC), checking one of a newly joined "
-    "user's first 5 messages. IMPORTANT EXEMPTION: announcements or "
-    "advertising of FREE IT, software development, or tech conferences, "
-    "hackathons, or developer meetups (e.g., IT evangelists or community "
-    "organizers promoting a free conference or meetup) are ALLOWED and MUST "
-    "NOT be classified as spam. Normal developer discussions, questions, "
-    "greetings, jokes, and open-source/article links are also allowed. "
+    "user's first 5 messages. The input may contain text, an attached image "
+    "(such as a flyer, banner, QR code, or promotional graphic), or both. "
+    "Inspect both text and image content for spam or unsolicited advertising. "
+    "IMPORTANT EXEMPTION: announcements, invitations, or posters/advertising "
+    "for FREE IT, software development, or tech conferences, hackathons, or "
+    "developer meetups (e.g., IT evangelists or community organizers "
+    "promoting a free conference or meetup) are ALLOWED and MUST NOT be "
+    "classified as spam. Normal developer discussions, questions, greetings, "
+    "jokes, developer memes, code/error screenshots, architecture diagrams, "
+    "and open-source/article links are also allowed. "
     "Classify as spam: crypto/trading/investment/passive-income schemes, "
     "betting/gambling, adult/dating content, shady earnings/remote-work "
     "offers (e.g., 'подработка', 'доход в день', 'пишите в ЛС'), paid "
     "course or unrelated commercial ads, channel promotion spam, "
-    "phishing/scam links, Farsi spam, or base64-encoded spam. "
+    "phishing/scam links or QR codes, Farsi spam, or base64-encoded spam. "
     "Is this message spam?"
 )
 MESSAGE_SPAM_TRUE_DESC = (
     "Spam, scam, phishing, crypto/investment/earnings pitch, unsolicited "
-    "commercial advertisement, paid course promo, channel promotion spam, "
-    "adult/gambling content, or shady income offers."
+    "commercial advertisement, promotional flyer/banner/QR code, paid course "
+    "promo, channel promotion spam, adult/gambling content, or shady income "
+    "offers in text or image."
 )
 MESSAGE_SPAM_FALSE_DESC = (
-    "Normal chat message, technical/IT discussion, question, open-source or "
-    "article share, or announcement/advertising of a free IT/tech "
-    "conference, developer meetup, or hackathon."
+    "Normal chat message, technical/IT discussion, question, code/error "
+    "screenshot, developer meme, open-source or article share, or "
+    "announcement/poster of a free IT/tech conference, developer meetup, or "
+    "hackathon."
 )
 
 logger = logging.getLogger(__name__)
@@ -169,7 +226,7 @@ async def _delete_user_rel_messages(
 
 
 async def _evaluate_noul_decision(
-    input_text: str,
+    input_data: genai_decisions.InputParam,
     question_id: str,
     instructions: str,
     true_description: str,
@@ -191,7 +248,7 @@ async def _evaluate_noul_decision(
     try:
         response = await genai_client.aio.decisions.create(
             model=DECISION_MODEL,
-            input=input_text,
+            input=input_data,
             questions=questions,
         )
     except Exception as exc:  # pylint: disable=broad-except
@@ -208,6 +265,131 @@ async def _evaluate_noul_decision(
         return None
 
     return answer.noul, answer.confidence
+
+
+def _is_intermittent_ban_error(err: TelegramError) -> bool:
+    # BadRequest and Forbidden subclass NetworkError in python-telegram-bot
+    if isinstance(err, (BadRequest, Forbidden)):
+        return False
+    return isinstance(err, (RetryAfter, TimedOut, NetworkError))
+
+
+def _get_ban_retry_delay(err: TelegramError, attempt: int) -> float:
+    if isinstance(err, RetryAfter):
+        raw_delay = (
+            err.retry_after.total_seconds()
+            if isinstance(err.retry_after, timedelta)
+            else float(err.retry_after)
+        )
+        return max(0.0, min(raw_delay, BAN_RETRY_MAX_DELAY))
+    return min(BAN_RETRY_BASE_DELAY * (2**attempt), BAN_RETRY_MAX_DELAY)
+
+
+async def _ban_user_with_retries(
+    chat_id: int, user: User, context: ContextTypes.DEFAULT_TYPE
+) -> Tuple[bool, Optional[TelegramError], int]:
+    for attempt in range(BAN_MAX_RETRIES + 1):
+        try:
+            await context.bot.ban_chat_member(chat_id, user.id)
+            return True, None, attempt
+        except TelegramError as err:
+            if not _is_intermittent_ban_error(err) or attempt == BAN_MAX_RETRIES:
+                return False, err, attempt
+            delay = _get_ban_retry_delay(err, attempt)
+            logger.warning(
+                "Intermittent error banning user %s (%s) (retry %d/%d in %.1fs): %s",
+                user.id,
+                user.name,
+                attempt + 1,
+                BAN_MAX_RETRIES,
+                delay,
+                err,
+            )
+            await asyncio.sleep(delay)
+    return False, None, BAN_MAX_RETRIES
+
+
+async def _notify_ban_failure(
+    chat_id: int,
+    user: User,
+    err: Optional[TelegramError],
+    retries: int,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    if retries > 0:
+        msg = (
+            f"Не удалось забанить {user.name} (id={user.id}) после {retries} "
+            f"попыток: {err}. Продолжаю следить за следующими "
+            f"{MONITORED_MESSAGES_COUNT} сообщениями."
+        )
+    else:
+        msg = (
+            f"Не удалось забанить {user.name} (id={user.id}): {err}. "
+            f"Продолжаю следить за следующими "
+            f"{MONITORED_MESSAGES_COUNT} сообщениями."
+        )
+    try:
+        await context.bot.send_message(chat_id, msg)
+    except TelegramError as send_err:
+        logger.error(
+            "Failed to notify chat %s about ban failure for %s: %s",
+            chat_id,
+            user.id,
+            send_err,
+        )
+
+
+async def _download_image_bytes(
+    file_obj: Any, file_id: str, mime_type: SupportedImageMimeType
+) -> Optional[ImageAttachment]:
+    try:
+        tg_file = await file_obj.get_file()
+        data = bytes(await tg_file.download_as_bytearray())
+    except TelegramError as err:
+        logger.warning("failed to download image attachment %s: %s", file_id, err)
+        return None
+    if not data or len(data) > MAX_IMAGE_BYTES:
+        logger.warning(
+            "ignoring empty or oversized image attachment %s (%d bytes)",
+            file_id,
+            len(data),
+        )
+        return None
+    return ImageAttachment(data=data, mime_type=mime_type, file_id=file_id)
+
+
+async def _extract_message_image(message: Message) -> Optional[ImageAttachment]:
+    if message.photo:
+        candidates = [p for p in message.photo if (p.file_size or 0) <= MAX_IMAGE_BYTES]
+        if not candidates:
+            logger.warning("skipping oversized photo in message %s", message.message_id)
+            return None
+        largest = max(candidates, key=lambda p: p.file_size or 0)
+        return await _download_image_bytes(largest, largest.file_id, "image/jpeg")
+
+    if message.document is not None and message.document.mime_type:
+        mime_type = SUPPORTED_IMAGE_MIME_TYPES.get(message.document.mime_type.lower())
+        if (
+            mime_type is not None
+            and (message.document.file_size or 0) <= MAX_IMAGE_BYTES
+        ):
+            return await _download_image_bytes(
+                message.document, message.document.file_id, mime_type
+            )
+    return None
+
+
+def _format_monitored_content_summary(
+    text: str, image: Optional[ImageAttachment]
+) -> str:
+    parts: list[str] = []
+    if text:
+        parts.append(text)
+    if image is not None:
+        parts.append(
+            f"[image mime={image.mime_type} file_id={image.file_id} bytes={len(image.data)}]"
+        )
+    return " ".join(parts)
 
 
 async def _get_user_bio(
@@ -236,7 +418,7 @@ async def is_profile_spam(profile_text: str) -> Tuple[bool, Optional[float]]:
     if not profile_text.strip():
         return False, None
     result = await _evaluate_noul_decision(
-        input_text=profile_text,
+        input_data=profile_text,
         question_id="is_profile_spam",
         instructions=PROFILE_SPAM_INSTRUCTIONS,
         true_description=PROFILE_SPAM_TRUE_DESC,
@@ -249,11 +431,30 @@ async def is_profile_spam(profile_text: str) -> Tuple[bool, Optional[float]]:
     return prob >= PROFILE_SPAM_THRESHOLD, prob
 
 
-async def is_message_spam(text: str) -> Tuple[bool, Optional[float]]:
-    if not text.strip():
+async def is_message_spam(
+    text: str = "", image: Optional[ImageAttachment] = None
+) -> Tuple[bool, Optional[float]]:
+    cleaned_text = text.strip()
+    if not cleaned_text and image is None:
         return False, None
+
+    if image is None:
+        input_payload: genai_decisions.InputParam = cleaned_text
+    else:
+        parts: list[genai_decisions.DecisionInputContentParam] = []
+        if cleaned_text:
+            parts.append({"type": "text", "text": cleaned_text})
+        parts.append(
+            {
+                "type": "image",
+                "data": base64.b64encode(image.data).decode("ascii"),
+                "mime_type": image.mime_type,
+            }
+        )
+        input_payload = parts
+
     result = await _evaluate_noul_decision(
-        input_text=text,
+        input_data=input_payload,
         question_id="is_spam",
         instructions=MESSAGE_SPAM_INSTRUCTIONS,
         true_description=MESSAGE_SPAM_TRUE_DESC,
@@ -363,8 +564,10 @@ async def catch_new_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
             profile_text = _format_user_profile(user, bio)
             spam, prob = await is_profile_spam(profile_text)
             if spam:
-                try:
-                    await context.bot.ban_chat_member(chat_id, user.id)
+                banned, last_err, retries = await _ban_user_with_retries(
+                    chat_id, user, context
+                )
+                if banned:
                     logger.warning(
                         "Banned new user %s (%s) for spam profile (prob=%s): %s",
                         user.id,
@@ -372,13 +575,17 @@ async def catch_new_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         prob,
                         profile_text,
                     )
-                except TelegramError as err:
+                else:
                     logger.error(
-                        "Failed to ban spam profile user %s (%s): %s",
+                        "Failed to ban spam profile user %s (%s) after %d retries (%s): %s",
                         user.id,
                         user.name,
-                        err,
+                        retries,
+                        profile_text,
+                        last_err,
                     )
+                    sqlite_db.add_monitored_user(user.id, MONITORED_MESSAGES_COUNT)
+                    await _notify_ban_failure(chat_id, user, last_err, retries, context)
                 continue
         await quarantine_user(user, chat_id, context)
 
@@ -441,30 +648,47 @@ async def _handle_monitored_message(
         return
 
     text = (message.text or message.caption or "").strip()
-    if not text:
+    image = await _extract_message_image(message)
+    if not text and image is None:
         return
 
-    spam, prob = await is_message_spam(text)
+    spam, prob = await is_message_spam(text, image=image)
     if spam:
+        content_summary = _format_monitored_content_summary(text, image)
         await _safe_delete_message(chat.id, message.message_id, context)
-        try:
-            await context.bot.ban_chat_member(chat.id, effective_user.id)
+        banned, last_err, retries = await _ban_user_with_retries(
+            chat.id, effective_user, context
+        )
+        if banned:
             logger.warning(
                 "Banned monitored user %s (%s) for spam message (prob=%s): %s",
                 effective_user.id,
                 effective_user.name,
                 prob,
-                text,
+                content_summary,
             )
-        except TelegramError as err:
+            sqlite_db.delete_monitored_user(effective_user.id)
+        else:
             logger.error(
-                "Failed to ban monitored spam user %s (%s) for message (%s): %s",
+                "Failed to ban monitored spam user %s (%s) after %d retries for message (%s): %s",
                 effective_user.id,
                 effective_user.name,
-                text,
-                err,
+                retries,
+                content_summary,
+                last_err,
             )
-        sqlite_db.delete_monitored_user(effective_user.id)
+            sqlite_db.add_monitored_user(effective_user.id, MONITORED_MESSAGES_COUNT)
+            await _notify_ban_failure(
+                chat.id, effective_user, last_err, retries, context
+            )
+        return
+
+    if prob is None:
+        logger.warning(
+            "Skipping monitored message count decrement for user %s (%s) due to unavailable spam check",
+            effective_user.id,
+            effective_user.name,
+        )
         return
 
     if update.edited_message is None:
@@ -534,7 +758,7 @@ async def is_worthy(text: str) -> bool:
         return True
 
     decision = await _evaluate_noul_decision(
-        input_text=text,
+        input_data=text,
         question_id="is_valid_bio",
         instructions=BIO_VALID_INSTRUCTIONS,
         true_description=BIO_VALID_TRUE_DESC,

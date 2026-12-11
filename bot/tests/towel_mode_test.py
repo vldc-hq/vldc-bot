@@ -1,3 +1,4 @@
+import base64
 import os
 import shutil
 import tempfile
@@ -8,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from google.genai import decisions as genai_decisions
 from telegram import User
-from telegram.error import TelegramError
+from telegram.error import Forbidden, NetworkError, RetryAfter, TelegramError, TimedOut
 
 os.environ.setdefault("TOKEN", "test-token")
 os.environ.setdefault("GEMINI_API_KEY", "test-key")
@@ -57,6 +58,8 @@ def _make_message(
     *,
     text: Optional[str] = None,
     caption: Optional[str] = None,
+    photo: Any = (),
+    document: Any = None,
     reply_to_user: Optional[User] = None,
 ) -> Any:
     reply_to = (
@@ -67,12 +70,46 @@ def _make_message(
         from_user=user,
         text=text,
         caption=caption,
+        photo=photo,
+        document=document,
         reply_to_message=reply_to,
         reply_text=AsyncMock(),
     )
 
 
-class TowelModeTest(IsolatedAsyncioTestCase):
+def _make_photo(
+    file_id: str = "photo_1",
+    file_size: int = 1234,
+    payload: bytes = b"fake-jpeg",
+) -> Any:
+    tg_file = SimpleNamespace(
+        download_as_bytearray=AsyncMock(return_value=bytearray(payload))
+    )
+    return SimpleNamespace(
+        file_id=file_id,
+        file_size=file_size,
+        get_file=AsyncMock(return_value=tg_file),
+    )
+
+
+def _make_document(
+    file_id: str = "doc_1",
+    mime_type: str = "image/png",
+    file_size: int = 1234,
+    payload: bytes = b"fake-png",
+) -> Any:
+    tg_file = SimpleNamespace(
+        download_as_bytearray=AsyncMock(return_value=bytearray(payload))
+    )
+    return SimpleNamespace(
+        file_id=file_id,
+        mime_type=mime_type,
+        file_size=file_size,
+        get_file=AsyncMock(return_value=tg_file),
+    )
+
+
+class _BaseTowelModeTest(IsolatedAsyncioTestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp()
         self.db_path = os.path.join(self.tmpdir, "test_towel.db")
@@ -102,6 +139,8 @@ class TowelModeTest(IsolatedAsyncioTestCase):
         self.db_patcher.stop()
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
+
+class TowelModeJoinAndChallengeTest(_BaseTowelModeTest):
     async def test_join_spam_profile_bans_immediately_and_logs(self):
         self.mock_decisions_create.return_value = _make_decision_response(
             "is_profile_spam", 0.95
@@ -341,6 +380,8 @@ class TowelModeTest(IsolatedAsyncioTestCase):
         if monitored:
             self.assertEqual(monitored["remaining_messages"], 5)
 
+
+class TowelModeMonitoringTest(_BaseTowelModeTest):
     async def test_monitored_user_5_clean_messages_then_unmonitored(self):
         self.mock_decisions_create.return_value = _make_decision_response(
             "is_spam", 0.1
@@ -564,7 +605,387 @@ class TowelModeTest(IsolatedAsyncioTestCase):
         monitored = self.db.find_monitored_user(306)
         self.assertIsNotNone(monitored)
         if monitored:
+            self.assertEqual(monitored["remaining_messages"], 5)
+
+    async def test_monitored_ban_retries_intermittent_error_and_succeeds(self):
+        self.mock_decisions_create.return_value = _make_decision_response(
+            "is_spam", 0.95
+        )
+        user = User(id=307, first_name="FlakyBan", is_bot=False)
+        self.db.add_monitored_user(307, remaining_messages=4)
+        bot = _make_bot()
+        bot.ban_chat_member = AsyncMock(side_effect=[TimedOut(), RetryAfter(1), None])
+        context = _make_context(bot)
+        msg = _make_message(707, user, text="Buy crypto right now @scam")
+        update = cast(
+            Any,
+            SimpleNamespace(
+                effective_user=user,
+                effective_message=msg,
+                message=msg,
+                edited_message=None,
+                effective_chat=SimpleNamespace(id=-100),
+            ),
+        )
+
+        with (
+            patch("skills.towel_mode.asyncio.sleep", new=AsyncMock()) as sleep_mock,
+            self.assertLogs(towel_mode.logger, level="WARNING") as logs,
+        ):
+            await towel_mode.catch_reply(update, context)
+
+        self.assertEqual(bot.ban_chat_member.await_count, 3)
+        self.assertEqual(sleep_mock.await_count, 2)
+        bot.send_message.assert_not_awaited()
+        self.assertIsNone(self.db.find_monitored_user(307))
+        self.assertIn("Banned monitored user 307", "\n".join(logs.output))
+
+    async def test_monitored_ban_fails_after_5_retries_notifies_chat_and_keeps_5_messages(
+        self,
+    ):
+        self.mock_decisions_create.return_value = _make_decision_response(
+            "is_spam", 0.96
+        )
+        user = User(id=308, first_name="PersistentFail", is_bot=False)
+        self.db.add_monitored_user(308, remaining_messages=2)
+        bot = _make_bot()
+        bot.ban_chat_member = AsyncMock(side_effect=NetworkError("gateway timeout"))
+        context = _make_context(bot)
+        spam_text = "Secret scam link t.me/bad_channel"
+        msg = _make_message(708, user, text=spam_text)
+        update = cast(
+            Any,
+            SimpleNamespace(
+                effective_user=user,
+                effective_message=msg,
+                message=msg,
+                edited_message=None,
+                effective_chat=SimpleNamespace(id=-100),
+            ),
+        )
+
+        with (
+            patch("skills.towel_mode.asyncio.sleep", new=AsyncMock()) as sleep_mock,
+            self.assertLogs(towel_mode.logger, level="ERROR") as logs,
+        ):
+            await towel_mode.catch_reply(update, context)
+
+        self.assertEqual(bot.ban_chat_member.await_count, 6)
+        self.assertEqual(sleep_mock.await_count, 5)
+        bot.delete_message.assert_awaited_once_with(chat_id=-100, message_id=708)
+        bot.send_message.assert_awaited_once()
+        chat_alert = bot.send_message.await_args.args[1]
+        self.assertEqual(bot.send_message.await_args.args[0], -100)
+        self.assertIn("308", chat_alert)
+        self.assertIn("5", chat_alert)
+        self.assertNotIn(spam_text, chat_alert)
+        monitored = self.db.find_monitored_user(308)
+        self.assertIsNotNone(monitored)
+        if monitored:
+            self.assertEqual(monitored["remaining_messages"], 5)
+        self.assertIn(spam_text, "\n".join(logs.output))
+
+    async def test_monitored_ban_non_retryable_error_fails_fast_notifies_chat_and_keeps_monitoring(
+        self,
+    ):
+        self.mock_decisions_create.return_value = _make_decision_response(
+            "is_spam", 0.94
+        )
+        user = User(id=309, first_name="AdminTarget", is_bot=False)
+        self.db.add_monitored_user(309, remaining_messages=3)
+        bot = _make_bot()
+        bot.ban_chat_member = AsyncMock(side_effect=Forbidden("not enough rights"))
+        context = _make_context(bot)
+        msg = _make_message(709, user, text="Buy shady promo @bad")
+        update = cast(
+            Any,
+            SimpleNamespace(
+                effective_user=user,
+                effective_message=msg,
+                message=msg,
+                edited_message=None,
+                effective_chat=SimpleNamespace(id=-100),
+            ),
+        )
+
+        with (
+            patch("skills.towel_mode.asyncio.sleep", new=AsyncMock()) as sleep_mock,
+            self.assertLogs(towel_mode.logger, level="ERROR"),
+        ):
+            await towel_mode.catch_reply(update, context)
+
+        self.assertEqual(bot.ban_chat_member.await_count, 1)
+        sleep_mock.assert_not_awaited()
+        bot.send_message.assert_awaited_once()
+        monitored = self.db.find_monitored_user(309)
+        self.assertIsNotNone(monitored)
+        if monitored:
+            self.assertEqual(monitored["remaining_messages"], 5)
+
+    async def test_join_spam_profile_failed_ban_after_5_retries_notifies_chat_and_monitors(
+        self,
+    ):
+        self.mock_decisions_create.return_value = _make_decision_response(
+            "is_profile_spam", 0.95
+        )
+        spam_user = User(
+            id=105,
+            first_name="Casino",
+            username="win_casino_777",
+            is_bot=False,
+        )
+        bot = _make_bot(bio="Play now at casino-link.example")
+        bot.ban_chat_member = AsyncMock(side_effect=TimedOut())
+        context = _make_context(bot)
+        update = cast(
+            Any,
+            SimpleNamespace(
+                message=SimpleNamespace(new_chat_members=[spam_user]),
+                effective_chat=SimpleNamespace(id=-100),
+            ),
+        )
+
+        with (
+            patch("skills.towel_mode.asyncio.sleep", new=AsyncMock()) as sleep_mock,
+            self.assertLogs(towel_mode.logger, level="ERROR") as logs,
+        ):
+            await towel_mode.catch_new_user(update, context)
+
+        self.assertEqual(bot.ban_chat_member.await_count, 6)
+        self.assertEqual(sleep_mock.await_count, 5)
+        bot.send_message.assert_awaited_once()
+        chat_alert = bot.send_message.await_args.args[1]
+        self.assertIn("105", chat_alert)
+        self.assertNotIn("casino-link.example", chat_alert)
+        self.assertIsNone(self.db.find_quarantine_user(105))
+        monitored = self.db.find_monitored_user(105)
+        self.assertIsNotNone(monitored)
+        if monitored:
+            self.assertEqual(monitored["remaining_messages"], 5)
+        self.assertIn("win_casino_777", "\n".join(logs.output))
+
+
+class TowelModeImageMonitoringTest(_BaseTowelModeTest):
+    async def test_monitored_user_image_only_spam_bans_deletes_and_logs(self):
+        self.mock_decisions_create.return_value = _make_decision_response(
+            "is_spam", 0.95
+        )
+        user = User(id=310, first_name="ImageSpammer", is_bot=False)
+        self.db.add_monitored_user(310, remaining_messages=5)
+        bot = _make_bot()
+        context = _make_context(bot)
+        payload = b"spam-jpeg-bytes"
+        photo = _make_photo(file_id="ph_spam_1", payload=payload)
+        msg = _make_message(710, user, text=None, caption=None, photo=[photo])
+        update = cast(
+            Any,
+            SimpleNamespace(
+                effective_user=user,
+                effective_message=msg,
+                message=msg,
+                edited_message=None,
+                effective_chat=SimpleNamespace(id=-100),
+            ),
+        )
+
+        with self.assertLogs(towel_mode.logger, level="WARNING") as logs:
+            await towel_mode.catch_reply(update, context)
+
+        self.mock_decisions_create.assert_awaited_once()
+        self.assertIsNotNone(self.mock_decisions_create.await_args)
+        if self.mock_decisions_create.await_args is not None:
+            sent_input = self.mock_decisions_create.await_args.kwargs["input"]
+            self.assertEqual(
+                sent_input,
+                [
+                    {
+                        "type": "image",
+                        "data": base64.b64encode(payload).decode("ascii"),
+                        "mime_type": "image/jpeg",
+                    }
+                ],
+            )
+        bot.delete_message.assert_awaited_once_with(chat_id=-100, message_id=710)
+        bot.ban_chat_member.assert_awaited_once_with(-100, 310)
+        self.assertIsNone(self.db.find_monitored_user(310))
+        self.assertIn("[image mime=image/jpeg", "\n".join(logs.output))
+
+    async def test_monitored_user_image_only_clean_decrements(self):
+        self.mock_decisions_create.return_value = _make_decision_response(
+            "is_spam", 0.1
+        )
+        user = User(id=311, first_name="MemePoster", is_bot=False)
+        self.db.add_monitored_user(311, remaining_messages=5)
+        bot = _make_bot()
+        context = _make_context(bot)
+        photo = _make_photo(file_id="ph_clean_1", payload=b"rust-meme")
+        msg = _make_message(711, user, text=None, caption=None, photo=[photo])
+        update = cast(
+            Any,
+            SimpleNamespace(
+                effective_user=user,
+                effective_message=msg,
+                message=msg,
+                edited_message=None,
+                effective_chat=SimpleNamespace(id=-100),
+            ),
+        )
+
+        await towel_mode.catch_reply(update, context)
+
+        bot.ban_chat_member.assert_not_awaited()
+        bot.delete_message.assert_not_awaited()
+        monitored = self.db.find_monitored_user(311)
+        self.assertIsNotNone(monitored)
+        if monitored:
             self.assertEqual(monitored["remaining_messages"], 4)
+
+    async def test_monitored_user_image_document_spam_bans(self):
+        self.mock_decisions_create.return_value = _make_decision_response(
+            "is_spam", 0.93
+        )
+        user = User(id=312, first_name="DocImageSpam", is_bot=False)
+        self.db.add_monitored_user(312, remaining_messages=5)
+        bot = _make_bot()
+        context = _make_context(bot)
+        payload = b"png-promo-banner"
+        doc = _make_document(
+            file_id="doc_png_1", mime_type="image/png", payload=payload
+        )
+        msg = _make_message(712, user, text=None, caption=None, document=doc)
+        update = cast(
+            Any,
+            SimpleNamespace(
+                effective_user=user,
+                effective_message=msg,
+                message=msg,
+                edited_message=None,
+                effective_chat=SimpleNamespace(id=-100),
+            ),
+        )
+
+        with self.assertLogs(towel_mode.logger, level="WARNING"):
+            await towel_mode.catch_reply(update, context)
+
+        self.assertIsNotNone(self.mock_decisions_create.await_args)
+        if self.mock_decisions_create.await_args is not None:
+            sent_input = self.mock_decisions_create.await_args.kwargs["input"]
+            self.assertEqual(
+                sent_input,
+                [
+                    {
+                        "type": "image",
+                        "data": base64.b64encode(payload).decode("ascii"),
+                        "mime_type": "image/png",
+                    }
+                ],
+            )
+        bot.delete_message.assert_awaited_once_with(chat_id=-100, message_id=712)
+        bot.ban_chat_member.assert_awaited_once_with(-100, 312)
+        self.assertIsNone(self.db.find_monitored_user(312))
+
+    async def test_monitored_user_image_with_caption_sends_both_blocks(self):
+        self.mock_decisions_create.return_value = _make_decision_response(
+            "is_spam", 0.05
+        )
+        user = User(id=313, first_name="ConfOrganizer", is_bot=False)
+        self.db.add_monitored_user(313, remaining_messages=5)
+        bot = _make_bot()
+        context = _make_context(bot)
+        payload = b"free-conf-poster"
+        photo = _make_photo(file_id="ph_conf_1", payload=payload)
+        msg = _make_message(
+            713, user, text=None, caption="Check this out", photo=[photo]
+        )
+        update = cast(
+            Any,
+            SimpleNamespace(
+                effective_user=user,
+                effective_message=msg,
+                message=msg,
+                edited_message=None,
+                effective_chat=SimpleNamespace(id=-100),
+            ),
+        )
+
+        await towel_mode.catch_reply(update, context)
+
+        self.assertIsNotNone(self.mock_decisions_create.await_args)
+        if self.mock_decisions_create.await_args is not None:
+            sent_input = self.mock_decisions_create.await_args.kwargs["input"]
+            self.assertEqual(
+                sent_input,
+                [
+                    {"type": "text", "text": "Check this out"},
+                    {
+                        "type": "image",
+                        "data": base64.b64encode(payload).decode("ascii"),
+                        "mime_type": "image/jpeg",
+                    },
+                ],
+            )
+        monitored = self.db.find_monitored_user(313)
+        self.assertIsNotNone(monitored)
+        if monitored:
+            self.assertEqual(monitored["remaining_messages"], 4)
+
+    async def test_monitored_user_image_download_failure_does_not_decrement(self):
+        user = User(id=314, first_name="BrokenPhoto", is_bot=False)
+        self.db.add_monitored_user(314, remaining_messages=5)
+        bot = _make_bot()
+        context = _make_context(bot)
+        photo = SimpleNamespace(
+            file_id="ph_err",
+            file_size=1024,
+            get_file=AsyncMock(side_effect=TelegramError("download failed")),
+        )
+        msg = _make_message(714, user, text=None, caption=None, photo=[photo])
+        update = cast(
+            Any,
+            SimpleNamespace(
+                effective_user=user,
+                effective_message=msg,
+                message=msg,
+                edited_message=None,
+                effective_chat=SimpleNamespace(id=-100),
+            ),
+        )
+
+        await towel_mode.catch_reply(update, context)
+
+        self.mock_decisions_create.assert_not_awaited()
+        bot.ban_chat_member.assert_not_awaited()
+        monitored = self.db.find_monitored_user(314)
+        self.assertIsNotNone(monitored)
+        if monitored:
+            self.assertEqual(monitored["remaining_messages"], 5)
+
+    async def test_monitored_user_non_image_document_ignored(self):
+        user = User(id=315, first_name="PdfSender", is_bot=False)
+        self.db.add_monitored_user(315, remaining_messages=5)
+        bot = _make_bot()
+        context = _make_context(bot)
+        doc = _make_document(file_id="doc_pdf", mime_type="application/pdf")
+        msg = _make_message(715, user, text=None, caption=None, document=doc)
+        update = cast(
+            Any,
+            SimpleNamespace(
+                effective_user=user,
+                effective_message=msg,
+                message=msg,
+                edited_message=None,
+                effective_chat=SimpleNamespace(id=-100),
+            ),
+        )
+
+        await towel_mode.catch_reply(update, context)
+
+        self.mock_decisions_create.assert_not_awaited()
+        bot.ban_chat_member.assert_not_awaited()
+        monitored = self.db.find_monitored_user(315)
+        self.assertIsNotNone(monitored)
+        if monitored:
+            self.assertEqual(monitored["remaining_messages"], 5)
 
     def test_message_spam_prompt_exempts_free_it_conferences(self):
         instructions = towel_mode.MESSAGE_SPAM_INSTRUCTIONS.lower()
