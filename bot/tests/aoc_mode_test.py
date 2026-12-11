@@ -7,6 +7,8 @@ from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import requests
+from telegram import ChatPermissions
+from telegram.error import TelegramError
 
 os.environ.setdefault("TOKEN", "test-token")
 os.environ.setdefault("GEMINI_API_KEY", "test-key")
@@ -182,6 +184,7 @@ class AocUpdateJobTest(IsolatedAsyncioTestCase):
         self.assertIn("@Alice", sent_text)
         self.assertIn("Day 1", sent_text)
         self.assertIn("0:08:00", sent_text)
+        bot.restrict_chat_member.assert_not_awaited()
 
     async def test_stale_cookie_alerts_chat_with_cooldown_and_resets_on_recovery(self):
         bot = AsyncMock()
@@ -274,3 +277,116 @@ class AocUpdateJobTest(IsolatedAsyncioTestCase):
                 await aoc_mode.update_aoc_data(context)
 
         bot.send_message.assert_not_awaited()
+
+
+def _day_member(name: str, stars: int, day: int, ts1: datetime, ts2: datetime):
+    return {
+        "name": name,
+        "stars": stars,
+        "completion_day_level": {
+            str(day): {
+                "1": {"get_star_ts": int(ts1.timestamp())},
+                "2": {"get_star_ts": int(ts2.timestamp())},
+            }
+        },
+    }
+
+
+class AocAiCheaterTest(IsolatedAsyncioTestCase):
+    now = datetime(2026, 12, 3, 9, 40, 0, tzinfo=timezone.utc)
+    day_start = datetime(2026, 12, 3, 5, 0, 0, tzinfo=timezone.utc)
+
+    async def _process(self, data: dict[str, Any], bot: AsyncMock) -> None:
+        with (
+            patch("skills.aoc_mode.get_group_chat_id", return_value="-100123"),
+            patch("skills.aoc_mode.db") as mock_db,
+        ):
+            mock_db.get_aoc_data.return_value = {"event": "2026", "members": {}}
+            await aoc_mode.process_aoc_update(data, bot, now=self.now)
+
+    async def test_ai_cheater_first_solver_is_shamed_and_muted_for_a_day(self):
+        bot = AsyncMock()
+        data = {
+            "event": "2026",
+            "members": {
+                "7": _day_member(
+                    "Amadest",
+                    6,
+                    3,
+                    self.day_start + timedelta(hours=4),
+                    self.day_start + timedelta(hours=4, minutes=36, seconds=18),
+                ),
+                "8": _day_member(
+                    "Alice",
+                    6,
+                    3,
+                    self.day_start + timedelta(hours=4, minutes=10),
+                    self.day_start + timedelta(hours=4, minutes=37),
+                ),
+            },
+        }
+
+        await self._process(data, bot)
+
+        bot.send_message.assert_awaited_once_with(
+            "-100123",
+            "Fuuuuuu!!! 🦀🦀🦀🦀 We don't respect AI cheaters here!!!! @Amadest",
+        )
+        bot.restrict_chat_member.assert_awaited_once_with(
+            "-100123",
+            209108399,
+            ChatPermissions.no_permissions(),
+            until_date=self.now + timedelta(days=1),
+        )
+
+    async def test_ai_cheater_not_first_means_regular_praise_and_no_mute(self):
+        bot = AsyncMock()
+        data = {
+            "event": "2026",
+            "members": {
+                "7": _day_member(
+                    "Amadest",
+                    6,
+                    3,
+                    self.day_start + timedelta(hours=4),
+                    self.day_start + timedelta(hours=4, minutes=36),
+                ),
+                "8": _day_member(
+                    "Alice",
+                    6,
+                    3,
+                    self.day_start + timedelta(hours=1),
+                    self.day_start + timedelta(hours=2),
+                ),
+            },
+        }
+
+        await self._process(data, bot)
+
+        bot.send_message.assert_awaited_once()
+        _, sent_text = bot.send_message.await_args.args
+        self.assertIn("@Alice", sent_text)
+        self.assertIn("Gut Gemacht", sent_text)
+        bot.restrict_chat_member.assert_not_awaited()
+
+    async def test_ai_cheater_mute_failure_does_not_break_update(self):
+        bot = AsyncMock()
+        bot.restrict_chat_member.side_effect = TelegramError("Not enough rights")
+        data = {
+            "event": "2026",
+            "members": {
+                "7": _day_member(
+                    "amadest",
+                    6,
+                    3,
+                    self.day_start + timedelta(hours=4),
+                    self.day_start + timedelta(hours=4, minutes=36),
+                ),
+            },
+        }
+
+        with self.assertLogs("skills.aoc_mode", level="ERROR"):
+            await self._process(data, bot)
+
+        bot.send_message.assert_awaited_once()
+        bot.restrict_chat_member.assert_awaited_once()
