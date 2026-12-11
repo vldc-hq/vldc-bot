@@ -69,6 +69,14 @@ class BotDB:
                     datetime DATETIME
                 )
             """)
+            # Towel Monitored
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS towel_monitored (
+                    user_id INTEGER PRIMARY KEY,
+                    remaining_messages INTEGER NOT NULL,
+                    created_at DATETIME
+                )
+            """)
             # Since Topics
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS since_topics (
@@ -234,6 +242,47 @@ class BotDB:
 
     def delete_all_quarantine_users(self) -> None:
         self.execute("DELETE FROM towel_quarantine")
+
+    # --- Towel Monitored ---
+    def add_monitored_user(self, user_id: int, remaining_messages: int = 5) -> None:
+        self.execute(
+            "INSERT OR REPLACE INTO towel_monitored (user_id, remaining_messages, created_at) VALUES (?, ?, ?)",
+            (user_id, remaining_messages, datetime.now()),
+        )
+
+    def find_monitored_user(self, user_id: int) -> Optional[Dict[str, Any]]:
+        row = self.fetchone(
+            "SELECT * FROM towel_monitored WHERE user_id = ?", (user_id,)
+        )
+        return dict(row) if row else None
+
+    def decrement_monitored_user(self, user_id: int) -> int:
+        with self._get_conn() as conn:
+            row = conn.execute(
+                "SELECT remaining_messages FROM towel_monitored WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+            if row is None:
+                return 0
+            remaining = int(row["remaining_messages"]) - 1
+            if remaining <= 0:
+                conn.execute(
+                    "DELETE FROM towel_monitored WHERE user_id = ?", (user_id,)
+                )
+                conn.commit()
+                return 0
+            conn.execute(
+                "UPDATE towel_monitored SET remaining_messages = ? WHERE user_id = ?",
+                (remaining, user_id),
+            )
+            conn.commit()
+            return remaining
+
+    def delete_monitored_user(self, user_id: int) -> None:
+        self.execute("DELETE FROM towel_monitored WHERE user_id = ?", (user_id,))
+
+    def delete_all_monitored_users(self) -> None:
+        self.execute("DELETE FROM towel_monitored")
 
     # --- Since Topics ---
     def get_since_topic(self, topic: str) -> Dict[str, Any]:

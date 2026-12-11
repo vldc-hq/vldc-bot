@@ -85,6 +85,45 @@ class TestBotDB(unittest.TestCase):
         self.db.delete_quarantine_user(user_id)
         self.assertIsNone(self.db.find_quarantine_user(user_id))
 
+    def test_towel_monitored(self):
+        user_id = 790
+        self.db.add_monitored_user(user_id, remaining_messages=5)
+
+        user: Optional[Dict[str, Any]] = self.db.find_monitored_user(user_id)
+        self.assertIsNotNone(user)
+        if user:
+            self.assertEqual(user["user_id"], user_id)
+            self.assertEqual(user["remaining_messages"], 5)
+
+        for expected in (4, 3, 2, 1):
+            remaining = self.db.decrement_monitored_user(user_id)
+            self.assertEqual(remaining, expected)
+            user = self.db.find_monitored_user(user_id)
+            self.assertIsNotNone(user)
+            if user:
+                self.assertEqual(user["remaining_messages"], expected)
+
+        remaining = self.db.decrement_monitored_user(user_id)
+        self.assertEqual(remaining, 0)
+        self.assertIsNone(self.db.find_monitored_user(user_id))
+        self.assertEqual(self.db.decrement_monitored_user(user_id), 0)
+
+        self.db.add_monitored_user(user_id, remaining_messages=2)
+        self.db.add_monitored_user(user_id, remaining_messages=5)
+        user = self.db.find_monitored_user(user_id)
+        self.assertIsNotNone(user)
+        if user:
+            self.assertEqual(user["remaining_messages"], 5)
+
+        self.db.delete_monitored_user(user_id)
+        self.assertIsNone(self.db.find_monitored_user(user_id))
+
+        self.db.add_monitored_user(101, remaining_messages=5)
+        self.db.add_monitored_user(102, remaining_messages=3)
+        self.db.delete_all_monitored_users()
+        self.assertIsNone(self.db.find_monitored_user(101))
+        self.assertIsNone(self.db.find_monitored_user(102))
+
     def test_since_topics(self):
         topic = "Rust"
         now = datetime.now()
