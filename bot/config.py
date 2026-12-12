@@ -1,6 +1,9 @@
 import os
 from typing import Optional, TypedDict
 
+DEFAULT_VOTEBAN_VOTES = 5
+DEFAULT_VOTEBAN_DURATION = "1d"
+
 
 class Config(TypedDict):
     DEBUG: bool
@@ -10,6 +13,8 @@ class Config(TypedDict):
     GROUP_CHAT_ID: Optional[str]
     SQLITE_DB_PATH: str
     SENTRY_DSN: Optional[str]
+    VOTEBAN_VOTES: int
+    VOTEBAN_DURATION: str
 
 
 def get_sqlite_db_path() -> str:
@@ -42,6 +47,19 @@ def get_group_chat_id() -> Optional[str]:
     return chat_id or None
 
 
+def get_voteban_votes() -> int:
+    """Get the number of votes needed to ban a user"""
+    try:
+        return max(1, int(os.getenv("VOTEBAN_VOTES", "")))
+    except ValueError:
+        return DEFAULT_VOTEBAN_VOTES
+
+
+def get_voteban_duration() -> str:
+    """Get the default voteban duration string like `1d 2h`"""
+    return os.getenv("VOTEBAN_DURATION", "").strip() or DEFAULT_VOTEBAN_DURATION
+
+
 def get_token() -> str:
     """Get Telegram bot Token from ENV"""
     token = os.getenv("TOKEN", None)
@@ -59,5 +77,7 @@ def get_config() -> Config:
         "GROUP_CHAT_ID": get_group_chat_id(),
         "SQLITE_DB_PATH": get_sqlite_db_path(),
         "SENTRY_DSN": os.getenv("SENTRY_DSN", None),
+        "VOTEBAN_VOTES": get_voteban_votes(),
+        "VOTEBAN_DURATION": get_voteban_duration(),
     }
     return config
