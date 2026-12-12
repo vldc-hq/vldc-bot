@@ -106,6 +106,14 @@ class BotDB:
                     last_shot DATETIME
                 )
             """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS roll_fools (
+                    chat_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    expires_at INTEGER NOT NULL,
+                    PRIMARY KEY (chat_id, user_id)
+                )
+            """)
             # Prism Words
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS prism_words (
@@ -392,6 +400,26 @@ class BotDB:
 
     def remove_all_hussars(self) -> None:
         self.execute("DELETE FROM roll_hussars")
+
+    def set_roll_fools(self, chat_id: int, user_id: int, expires_at: int) -> int:
+        row = self.fetchone(
+            "INSERT INTO roll_fools (chat_id, user_id, expires_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(chat_id, user_id) DO UPDATE SET "
+            "expires_at = MAX(roll_fools.expires_at, excluded.expires_at) "
+            "RETURNING expires_at",
+            (chat_id, user_id, expires_at),
+        )
+        assert row is not None
+        return int(row["expires_at"])
+
+    def is_roll_fools_active(self, chat_id: int, user_id: int, now: int) -> bool:
+        return (
+            self.fetchone(
+                "SELECT 1 FROM roll_fools WHERE chat_id=? AND user_id=? AND expires_at>?",
+                (chat_id, user_id, now),
+            )
+            is not None
+        )
 
     # --- Prism Words ---
     def add_prism_word(self, word: str) -> None:
