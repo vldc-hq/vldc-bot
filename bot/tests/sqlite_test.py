@@ -155,6 +155,75 @@ class TestBotDB(unittest.TestCase):
         self.db.mark_seen_user(user_id)
         self.assertTrue(self.db.is_user_seen(user_id))
 
+    def test_quarantine_state_challenge_generation_and_deadline_extension(self):
+        user_id = 792
+        self.assertTrue(
+            self.db.add_quarantine_user(
+                user_id, 60, state="screening", generation="gen-1"
+            )
+        )
+        q = self.db.find_quarantine_user(user_id)
+        self.assertIsNotNone(q)
+        if q:
+            self.assertEqual(q["state"], "screening")
+            self.assertEqual(q["generation"], "gen-1")
+            self.assertIsNone(q["challenge_message_id"])
+
+        # Mismatched generation is rejected
+        self.assertFalse(
+            self.db.set_quarantine_challenge(user_id, 555, 60, generation="wrong")
+        )
+        self.assertFalse(self.db.delete_quarantine_user(user_id, generation="wrong"))
+
+        # Matching generation transitions to ready and binds challenge message id
+        self.assertTrue(
+            self.db.set_quarantine_challenge(user_id, 555, 60, generation="gen-1")
+        )
+        q = self.db.find_quarantine_user(user_id)
+        self.assertIsNotNone(q)
+        if q:
+            self.assertEqual(q["state"], "ready")
+            self.assertEqual(q["challenge_message_id"], 555)
+            self.assertIn(555, q["rel_messages"])
+            old_deadline = q["datetime"]
+            self.assertTrue(
+                self.db.extend_quarantine_deadline(user_id, 15, generation="gen-1")
+            )
+            q2 = self.db.find_quarantine_user(user_id)
+            self.assertIsNotNone(q2)
+            if q2:
+                self.assertGreater(q2["datetime"], old_deadline)
+
+        self.assertTrue(self.db.delete_quarantine_user(user_id, generation="gen-1"))
+        self.assertIsNone(self.db.find_quarantine_user(user_id))
+
+    def test_decrement_monitored_repairs_null_created_at_and_exact_boundary(self):
+        min_age = timedelta(hours=24)
+        user_null = 793
+        self.db.execute(
+            "INSERT INTO towel_monitored (user_id, remaining_messages, created_at) VALUES (?, ?, NULL)",
+            (user_null, 1),
+        )
+        self.assertEqual(
+            self.db.decrement_monitored_user(user_null, min_age=min_age), 0
+        )
+        repaired = self.db.find_monitored_user(user_null)
+        self.assertIsNotNone(repaired)
+        if repaired:
+            self.assertIsInstance(repaired["created_at"], datetime)
+
+        # Crossing 24h boundary when remaining_messages is already 0 graduates the user
+        user_boundary = 794
+        self.db.add_monitored_user(
+            user_boundary,
+            remaining_messages=0,
+            created_at=datetime.now() - timedelta(hours=24, seconds=1),
+        )
+        self.assertEqual(
+            self.db.decrement_monitored_user(user_boundary, min_age=min_age), 0
+        )
+        self.assertIsNone(self.db.find_monitored_user(user_boundary))
+
     def test_since_topics(self):
         topic = "Rust"
         now = datetime.now()

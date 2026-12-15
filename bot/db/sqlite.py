@@ -1,6 +1,7 @@
 import sqlite3
 import logging
 import json
+import uuid
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, List, Dict, Iterator, Optional
@@ -74,9 +75,27 @@ class BotDB:
                 CREATE TABLE IF NOT EXISTS towel_quarantine (
                     user_id INTEGER PRIMARY KEY,
                     rel_messages TEXT,
-                    datetime DATETIME
+                    datetime DATETIME,
+                    challenge_message_id INTEGER,
+                    generation TEXT,
+                    state TEXT NOT NULL DEFAULT 'ready'
                 )
             """)
+            existing_cols = {
+                row[1]
+                for row in conn.execute(
+                    "PRAGMA table_info(towel_quarantine)"
+                ).fetchall()
+            }
+            for col_name, col_def in (
+                ("challenge_message_id", "INTEGER"),
+                ("generation", "TEXT"),
+                ("state", "TEXT NOT NULL DEFAULT 'ready'"),
+            ):
+                if col_name not in existing_cols:
+                    conn.execute(
+                        f"ALTER TABLE towel_quarantine ADD COLUMN {col_name} {col_def}"
+                    )
             # Towel Monitored
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS towel_monitored (
@@ -231,14 +250,26 @@ class BotDB:
         self.execute("DELETE FROM buktopuha_players")
 
     # --- Towel Quarantine ---
-    def add_quarantine_user(self, user_id: int, quarantine_time_min: int) -> bool:
+    def add_quarantine_user(
+        self,
+        user_id: int,
+        quarantine_time_min: int,
+        *,
+        state: str = "ready",
+        generation: Optional[str] = None,
+    ) -> bool:
+        gen = generation or uuid.uuid4().hex
         with self._get_conn() as conn:
             cursor = conn.execute(
-                "INSERT OR IGNORE INTO towel_quarantine (user_id, rel_messages, datetime) VALUES (?, ?, ?)",
+                "INSERT OR IGNORE INTO towel_quarantine "
+                "(user_id, rel_messages, datetime, challenge_message_id, generation, state) "
+                "VALUES (?, ?, ?, NULL, ?, ?)",
                 (
                     user_id,
                     json.dumps([]),
                     datetime.now() + timedelta(minutes=quarantine_time_min),
+                    gen,
+                    state,
                 ),
             )
             return cursor.rowcount > 0
@@ -274,8 +305,100 @@ class BotDB:
                 (json.dumps(list(rel_messages)), user_id),
             )
 
-    def delete_quarantine_user(self, user_id: int) -> None:
-        self.execute("DELETE FROM towel_quarantine WHERE user_id = ?", (user_id,))
+    def set_quarantine_challenge(
+        self,
+        user_id: int,
+        message_id: int,
+        quarantine_time_min: int,
+        generation: Optional[str] = None,
+    ) -> bool:
+        with self._get_conn() as conn:
+            row = conn.execute(
+                "SELECT rel_messages, generation FROM towel_quarantine WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            if generation is not None and row["generation"] != generation:
+                return False
+            rel_messages = set(json.loads(row["rel_messages"]))
+            rel_messages.add(message_id)
+            new_deadline = datetime.now() + timedelta(minutes=quarantine_time_min)
+            if generation is not None:
+                cursor = conn.execute(
+                    "UPDATE towel_quarantine SET rel_messages = ?, challenge_message_id = ?, "
+                    "state = 'ready', datetime = ? WHERE user_id = ? AND generation = ?",
+                    (
+                        json.dumps(list(rel_messages)),
+                        message_id,
+                        new_deadline,
+                        user_id,
+                        generation,
+                    ),
+                )
+            else:
+                cursor = conn.execute(
+                    "UPDATE towel_quarantine SET rel_messages = ?, challenge_message_id = ?, "
+                    "state = 'ready', datetime = ? WHERE user_id = ?",
+                    (
+                        json.dumps(list(rel_messages)),
+                        message_id,
+                        new_deadline,
+                        user_id,
+                    ),
+                )
+            return cursor.rowcount > 0
+
+    def extend_quarantine_deadline(
+        self,
+        user_id: int,
+        extra_minutes: int,
+        generation: Optional[str] = None,
+    ) -> bool:
+        with self._get_conn() as conn:
+            row = conn.execute(
+                "SELECT datetime, generation FROM towel_quarantine WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            if generation is not None and row["generation"] != generation:
+                return False
+            now = datetime.now()
+            current_dt = row["datetime"]
+            base = (
+                current_dt
+                if isinstance(current_dt, datetime) and current_dt > now
+                else now
+            )
+            new_deadline = base + timedelta(minutes=extra_minutes)
+            if generation is not None:
+                cursor = conn.execute(
+                    "UPDATE towel_quarantine SET datetime = ? WHERE user_id = ? AND generation = ?",
+                    (new_deadline, user_id, generation),
+                )
+            else:
+                cursor = conn.execute(
+                    "UPDATE towel_quarantine SET datetime = ? WHERE user_id = ?",
+                    (new_deadline, user_id),
+                )
+            return cursor.rowcount > 0
+
+    def delete_quarantine_user(
+        self, user_id: int, generation: Optional[str] = None
+    ) -> bool:
+        with self._get_conn() as conn:
+            if generation is not None:
+                cursor = conn.execute(
+                    "DELETE FROM towel_quarantine WHERE user_id = ? AND generation = ?",
+                    (user_id, generation),
+                )
+            else:
+                cursor = conn.execute(
+                    "DELETE FROM towel_quarantine WHERE user_id = ?",
+                    (user_id,),
+                )
+            return cursor.rowcount > 0
 
     def delete_all_quarantine_users(self) -> None:
         self.execute("DELETE FROM towel_quarantine")
@@ -316,21 +439,31 @@ class BotDB:
                 return 0
             remaining = max(0, int(row["remaining_messages"]) - 1)
             created_at = row["created_at"]
-            age_satisfied = (
-                min_age is None
-                or not isinstance(created_at, datetime)
-                or (datetime.now() - created_at) >= min_age
-            )
+            repaired_created_at: Optional[datetime] = None
+            if min_age is None:
+                age_satisfied = True
+            elif isinstance(created_at, datetime):
+                age_satisfied = (datetime.now() - created_at) >= min_age
+            else:
+                age_satisfied = False
+                repaired_created_at = datetime.now()
+
             if remaining <= 0 and age_satisfied:
                 conn.execute(
                     "DELETE FROM towel_monitored WHERE user_id = ?", (user_id,)
                 )
                 conn.commit()
                 return 0
-            conn.execute(
-                "UPDATE towel_monitored SET remaining_messages = ? WHERE user_id = ?",
-                (remaining, user_id),
-            )
+            if repaired_created_at is not None:
+                conn.execute(
+                    "UPDATE towel_monitored SET remaining_messages = ?, created_at = ? WHERE user_id = ?",
+                    (remaining, repaired_created_at, user_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE towel_monitored SET remaining_messages = ? WHERE user_id = ?",
+                    (remaining, user_id),
+                )
             conn.commit()
             return remaining
 

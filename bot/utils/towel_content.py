@@ -1,7 +1,7 @@
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, Dict, Iterable, List, Literal, Optional
+from typing import Any, Dict, Iterable, List, Literal, Optional, Tuple
 
 from telegram import ChatMember, ChatPermissions, InlineKeyboardMarkup, Message, User
 from telegram.constants import ChatMemberStatus, MessageEntityType
@@ -367,6 +367,37 @@ def _extract_story_and_markup_parts(message: Message) -> List[str]:
     return parts
 
 
+def _extract_media_metadata_parts(message: Message) -> List[str]:
+    parts: List[str] = []
+    document = getattr(message, "document", None)
+    if document is not None:
+        file_name = getattr(document, "file_name", None)
+        if file_name:
+            parts.append(f"[document: {file_name}]")
+
+    audio = getattr(message, "audio", None)
+    if audio is not None:
+        audio_fields = [
+            str(v)
+            for v in (
+                getattr(audio, "performer", None),
+                getattr(audio, "title", None),
+                getattr(audio, "file_name", None),
+            )
+            if v
+        ]
+        if audio_fields:
+            parts.append(f"[audio: {' - '.join(audio_fields)}]")
+
+    for kind in ("video", "animation"):
+        media = getattr(message, kind, None)
+        if media is not None:
+            file_name = getattr(media, "file_name", None)
+            if file_name:
+                parts.append(f"[{kind}: {file_name}]")
+    return parts
+
+
 def extract_message_text(message: Message) -> str:
     parts: List[str] = []
     base_text = (
@@ -382,6 +413,7 @@ def extract_message_text(message: Message) -> str:
     parts.extend(_extract_poll_parts(message))
     parts.extend(_extract_contact_parts(message))
     parts.extend(_extract_story_and_markup_parts(message))
+    parts.extend(_extract_media_metadata_parts(message))
     return "\n".join(parts)
 
 
@@ -445,3 +477,40 @@ def is_member_join(old_member: ChatMember, new_member: ChatMember) -> bool:
         and bool(getattr(new_member, "is_member", False))
     )
     return not was_member and now_member
+
+
+def is_valid_challenge_reply(
+    reply_to: Any, bot_user_id: int, challenge_msg_id: Optional[int]
+) -> bool:
+    if reply_to is None:
+        return False
+    if challenge_msg_id is not None:
+        return getattr(reply_to, "message_id", None) == challenge_msg_id
+    return reply_to.from_user is not None and reply_to.from_user.id == bot_user_id
+
+
+def parse_trap_callback_data(
+    data: Optional[str], magic_number: str
+) -> Tuple[bool, Optional[str]]:
+    if not data:
+        return False, None
+    if data == magic_number:
+        return True, None
+    prefix = f"{magic_number}:"
+    if data.startswith(prefix):
+        return True, data.removeprefix(prefix)
+    return False, None
+
+
+def is_trap_owner(entry: Dict[str, Any], token: Optional[str], query: Any) -> bool:
+    gen = entry.get("generation")
+    challenge_msg_id = entry.get("challenge_message_id")
+    if token is not None and token != gen:
+        return False
+    if challenge_msg_id is not None:
+        query_msg = getattr(query, "message", None)
+        if getattr(query_msg, "message_id", None) != challenge_msg_id:
+            return False
+        if gen is not None and token != gen:
+            return False
+    return True

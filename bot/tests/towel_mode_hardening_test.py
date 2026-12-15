@@ -121,7 +121,11 @@ class TowelModeHardeningTest(IsolatedAsyncioTestCase):
         self.client_patcher.start()
         self.gemini_patcher.start()
         self.openai_patcher.start()
+        chat_patcher = patch("utils.towel_tg.get_group_chat_id", return_value=None)
+        chat_patcher.start()
+        self.addCleanup(chat_patcher.stop)
         towel_mode._recent_joins.clear()  # pylint: disable=protected-access  # pyright: ignore[reportPrivateUsage]
+        towel_mode._user_locks.clear()  # pylint: disable=protected-access  # pyright: ignore[reportPrivateUsage]
 
     def tearDown(self):
         self.openai_patcher.stop()
