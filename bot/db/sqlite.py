@@ -85,6 +85,13 @@ class BotDB:
                     created_at DATETIME
                 )
             """)
+            # Towel Seen Users
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS towel_seen_users (
+                    user_id INTEGER PRIMARY KEY,
+                    first_seen DATETIME
+                )
+            """)
             # Since Topics
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS since_topics (
@@ -224,17 +231,17 @@ class BotDB:
         self.execute("DELETE FROM buktopuha_players")
 
     # --- Towel Quarantine ---
-    def add_quarantine_user(self, user_id: int, quarantine_time_min: int) -> None:
-        if self.find_quarantine_user(user_id) is not None:
-            return
-        self.execute(
-            "INSERT INTO towel_quarantine (user_id, rel_messages, datetime) VALUES (?, ?, ?)",
-            (
-                user_id,
-                json.dumps([]),
-                datetime.now() + timedelta(minutes=quarantine_time_min),
-            ),
-        )
+    def add_quarantine_user(self, user_id: int, quarantine_time_min: int) -> bool:
+        with self._get_conn() as conn:
+            cursor = conn.execute(
+                "INSERT OR IGNORE INTO towel_quarantine (user_id, rel_messages, datetime) VALUES (?, ?, ?)",
+                (
+                    user_id,
+                    json.dumps([]),
+                    datetime.now() + timedelta(minutes=quarantine_time_min),
+                ),
+            )
+            return cursor.rowcount > 0
 
     def find_quarantine_user(self, user_id: int) -> Optional[Dict[str, Any]]:
         row = self.fetchone(
@@ -274,11 +281,22 @@ class BotDB:
         self.execute("DELETE FROM towel_quarantine")
 
     # --- Towel Monitored ---
-    def add_monitored_user(self, user_id: int, remaining_messages: int = 5) -> None:
-        self.execute(
-            "INSERT OR REPLACE INTO towel_monitored (user_id, remaining_messages, created_at) VALUES (?, ?, ?)",
-            (user_id, remaining_messages, datetime.now()),
-        )
+    def add_monitored_user(
+        self,
+        user_id: int,
+        remaining_messages: int = 5,
+        created_at: Optional[datetime] = None,
+    ) -> None:
+        now = created_at or datetime.now()
+        with self._get_conn() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO towel_monitored (user_id, remaining_messages, created_at) VALUES (?, ?, ?)",
+                (user_id, remaining_messages, now),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO towel_seen_users (user_id, first_seen) VALUES (?, ?)",
+                (user_id, datetime.now()),
+            )
 
     def find_monitored_user(self, user_id: int) -> Optional[Dict[str, Any]]:
         row = self.fetchone(
@@ -286,16 +304,24 @@ class BotDB:
         )
         return dict(row) if row else None
 
-    def decrement_monitored_user(self, user_id: int) -> int:
+    def decrement_monitored_user(
+        self, user_id: int, min_age: Optional[timedelta] = None
+    ) -> int:
         with self._get_conn() as conn:
             row = conn.execute(
-                "SELECT remaining_messages FROM towel_monitored WHERE user_id = ?",
+                "SELECT remaining_messages, created_at FROM towel_monitored WHERE user_id = ?",
                 (user_id,),
             ).fetchone()
             if row is None:
                 return 0
-            remaining = int(row["remaining_messages"]) - 1
-            if remaining <= 0:
+            remaining = max(0, int(row["remaining_messages"]) - 1)
+            created_at = row["created_at"]
+            age_satisfied = (
+                min_age is None
+                or not isinstance(created_at, datetime)
+                or (datetime.now() - created_at) >= min_age
+            )
+            if remaining <= 0 and age_satisfied:
                 conn.execute(
                     "DELETE FROM towel_monitored WHERE user_id = ?", (user_id,)
                 )
@@ -313,6 +339,22 @@ class BotDB:
 
     def delete_all_monitored_users(self) -> None:
         self.execute("DELETE FROM towel_monitored")
+
+    # --- Towel Seen Users ---
+    def mark_seen_user(self, user_id: int) -> None:
+        self.execute(
+            "INSERT OR IGNORE INTO towel_seen_users (user_id, first_seen) VALUES (?, ?)",
+            (user_id, datetime.now()),
+        )
+
+    def is_user_seen(self, user_id: int) -> bool:
+        row = self.fetchone(
+            "SELECT 1 FROM towel_seen_users WHERE user_id = ?", (user_id,)
+        )
+        return row is not None
+
+    def delete_seen_user(self, user_id: int) -> None:
+        self.execute("DELETE FROM towel_seen_users WHERE user_id = ?", (user_id,))
 
     # --- Since Topics ---
     def get_since_topic(self, topic: str) -> Dict[str, Any]:

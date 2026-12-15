@@ -11,6 +11,7 @@ import logging
 from typing import Any, cast
 
 import sentry_sdk  # noqa: E402
+from telegram import Update  # noqa: E402
 from telegram.ext import ApplicationBuilder, ContextTypes  # noqa: E402
 from telegram.request import HTTPXRequest  # noqa: E402
 
@@ -70,7 +71,7 @@ def main():
         skill["add_handlers"](application, handler_group)
 
     # let's go dude
-    application.run_polling(bootstrap_retries=-1)
+    application.run_polling(bootstrap_retries=-1, allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":

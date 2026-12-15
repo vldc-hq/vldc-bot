@@ -1,6 +1,6 @@
 import os
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 from db.sqlite import BotDB
 
@@ -65,7 +65,8 @@ class TestBotDB(unittest.TestCase):
 
     def test_towel_quarantine(self):
         user_id = 789
-        self.db.add_quarantine_user(user_id, quarantine_time_min=60)
+        self.assertTrue(self.db.add_quarantine_user(user_id, quarantine_time_min=60))
+        self.assertFalse(self.db.add_quarantine_user(user_id, quarantine_time_min=60))
 
         user: Optional[Dict[str, Any]] = self.db.find_quarantine_user(user_id)
         self.assertIsNotNone(user)
@@ -123,6 +124,36 @@ class TestBotDB(unittest.TestCase):
         self.db.delete_all_monitored_users()
         self.assertIsNone(self.db.find_monitored_user(101))
         self.assertIsNone(self.db.find_monitored_user(102))
+
+    def test_towel_monitored_min_age_and_seen_users(self):
+        user_id = 791
+        self.assertFalse(self.db.is_user_seen(user_id))
+        self.db.add_monitored_user(user_id, remaining_messages=2)
+        self.assertTrue(self.db.is_user_seen(user_id))
+
+        min_age = timedelta(hours=24)
+        self.assertEqual(self.db.decrement_monitored_user(user_id, min_age=min_age), 1)
+        self.assertEqual(self.db.decrement_monitored_user(user_id, min_age=min_age), 0)
+        # Still kept because 24h have not elapsed
+        monitored = self.db.find_monitored_user(user_id)
+        self.assertIsNotNone(monitored)
+        if monitored:
+            self.assertEqual(monitored["remaining_messages"], 0)
+
+        # Once created_at is >= 24h old, next decrement graduates the user
+        self.db.add_monitored_user(
+            user_id,
+            remaining_messages=1,
+            created_at=datetime.now() - timedelta(hours=25),
+        )
+        self.assertEqual(self.db.decrement_monitored_user(user_id, min_age=min_age), 0)
+        self.assertIsNone(self.db.find_monitored_user(user_id))
+        self.assertTrue(self.db.is_user_seen(user_id))
+
+        self.db.delete_seen_user(user_id)
+        self.assertFalse(self.db.is_user_seen(user_id))
+        self.db.mark_seen_user(user_id)
+        self.assertTrue(self.db.is_user_seen(user_id))
 
     def test_since_topics(self):
         topic = "Rust"

@@ -2,171 +2,111 @@ import asyncio
 import base64
 import logging
 import os
-from dataclasses import dataclass
+import time
 from datetime import datetime, timedelta
 from random import choice
-from typing import Any, Dict, Literal, Optional, Tuple, cast
+from typing import Any, Dict, Optional, Tuple, cast
 
 import openai
 from google import genai
 from google.genai import decisions as genai_decisions, types as genai_types
 from telegram import (
+    Chat,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
-    Message,
     Update,
     User,
 )
-from telegram.error import (
-    BadRequest,
-    Forbidden,
-    NetworkError,
-    RetryAfter,
-    TelegramError,
-    TimedOut,
-)
+from telegram.constants import ChatType
+from telegram.error import TelegramError
 from telegram.ext import (
-    MessageHandler,
-    ContextTypes,
     CallbackQueryHandler,
+    ChatMemberHandler,
+    ContextTypes,
+    MessageHandler,
     filters,
 )
 
 from config import get_config
 from db.sqlite import db as sqlite_db
 from mode import Mode
+from permissions import is_admin
 from typing_utils import App
+from utils.towel_content import (
+    BAN_RETRY_BASE_DELAY,
+    BAN_RETRY_MAX_DELAY,
+    BIO_VALID_FALSE_DESC,
+    BIO_VALID_INSTRUCTIONS,
+    BIO_VALID_TRUE_DESC,
+    I_AM_BOT,
+    ImageAttachment,
+    MAX_IMAGE_BYTES,
+    MEMBER_PERMISSIONS,
+    MESSAGE_SPAM_FALSE_DESC,
+    MESSAGE_SPAM_INSTRUCTIONS,
+    MESSAGE_SPAM_TRUE_DESC,
+    PROFILE_SPAM_FALSE_DESC,
+    PROFILE_SPAM_INSTRUCTIONS,
+    PROFILE_SPAM_TRUE_DESC,
+    QUARANTINE_PERMISSIONS,
+    SUPPORTED_IMAGE_MIME_TYPES,
+    SupportedImageMimeType,
+    extract_message_image,
+    extract_message_text,
+    format_monitored_content_summary,
+    format_user_profile,
+    get_ban_retry_delay,
+    is_intermittent_ban_error,
+    is_member_join,
+    is_time_gone,
+)
+
+__all__ = [
+    "BAN_MAX_RETRIES",
+    "BAN_RETRY_BASE_DELAY",
+    "BAN_RETRY_MAX_DELAY",
+    "BIO_VALID_THRESHOLD",
+    "I_AM_BOT",
+    "ImageAttachment",
+    "MAGIC_NUMBER",
+    "MAX_IMAGE_BYTES",
+    "MEMBER_PERMISSIONS",
+    "MESSAGE_SPAM_INSTRUCTIONS",
+    "MESSAGE_SPAM_THRESHOLD",
+    "MIN_INTRO_LENGTH",
+    "MONITORED_MESSAGES_COUNT",
+    "MONITORED_MIN_DURATION",
+    "PROFILE_SPAM_THRESHOLD",
+    "QUARANTINE_PERMISSIONS",
+    "QUARANTINE_TIME",
+    "SUPPORTED_IMAGE_MIME_TYPES",
+    "SupportedImageMimeType",
+    "add_towel_mode",
+    "ban_user",
+    "catch_chat_member",
+    "catch_new_user",
+    "catch_reply",
+    "i_am_a_bot_btn",
+    "is_message_spam",
+    "is_profile_spam",
+    "is_worthy",
+    "mode",
+    "quarantine_filter",
+    "quarantine_user",
+]
 
 MAGIC_NUMBER = "42"
 QUARANTINE_TIME = 60
 MIN_INTRO_LENGTH = 32
 MONITORED_MESSAGES_COUNT = 5
+MONITORED_MIN_DURATION = timedelta(hours=24)
+JOIN_DEDUP_TTL_SECONDS = 60.0
 DECISION_MODEL = "gemini-decision-1"
 DECISION_API_VERSION = "v1beta"
 PROFILE_SPAM_THRESHOLD = 0.85
 BIO_VALID_THRESHOLD = 0.6
 MESSAGE_SPAM_THRESHOLD = 0.8
 BAN_MAX_RETRIES = 5
-BAN_RETRY_BASE_DELAY = 1.0
-BAN_RETRY_MAX_DELAY = 30.0
-MAX_IMAGE_BYTES = 5 * 1024 * 1024
-
-SupportedImageMimeType = Literal[
-    "image/png",
-    "image/jpeg",
-    "image/webp",
-    "image/heic",
-    "image/heif",
-    "image/gif",
-    "image/bmp",
-    "image/tiff",
-]
-
-SUPPORTED_IMAGE_MIME_TYPES: Dict[str, SupportedImageMimeType] = {
-    "image/png": "image/png",
-    "image/jpeg": "image/jpeg",
-    "image/jpg": "image/jpeg",
-    "image/webp": "image/webp",
-    "image/heic": "image/heic",
-    "image/heif": "image/heif",
-    "image/gif": "image/gif",
-    "image/bmp": "image/bmp",
-    "image/tiff": "image/tiff",
-}
-
-
-@dataclass(frozen=True)
-class ImageAttachment:
-    data: bytes
-    mime_type: SupportedImageMimeType
-    file_id: str
-
-
-I_AM_BOT = [
-    "I am a bot!",
-    "Я бот!",
-    "私はボットです！",
-    "Ma olen bot!",
-    "मैं एक बॉट हूँ!",
-    "Je suis un bot!",
-    "Unë jam një bot!",
-    "أنا بوت!",
-    "אני בוט!",
-    "Sono un robot!",
-    "我是機器人！",
-]
-
-PROFILE_SPAM_INSTRUCTIONS = (
-    "Is this Telegram user profile (name, username, bio) obviously a spam, "
-    "scam, adult/escort, crypto/investment/gambling, or commercial advertising "
-    "account joining a software developer community chat?"
-)
-PROFILE_SPAM_TRUE_DESC = (
-    "Obvious spam, scam, adult content/OnlyFans, crypto/trading/betting "
-    "promotion, selling goods/services/accounts, or unsolicited commercial "
-    "links/channels in name, username, or bio."
-)
-PROFILE_SPAM_FALSE_DESC = (
-    "Normal personal name, nickname, developer/IT job title, personal "
-    "blog/GitHub/portfolio, IT community/conference organizer, or "
-    "empty/minimal profile."
-)
-
-BIO_VALID_INSTRUCTIONS = (
-    "You are a spam-fighting gatekeeper for a Russian-speaking software "
-    "development community chat (VLDC). All users entering the chat must "
-    "reply with a genuine short bio/self-introduction in Russian (at least "
-    "32 characters). Note: IT conference or meetup organizers/evangelists "
-    "introducing themselves legitimately are allowed. Using a different "
-    "language (especially Farsi), encoding the answer in base64, writing "
-    "spam/ads/crypto/investment/earnings pitches/channel promotions, or "
-    "sending generic filler with no personal/professional info are red flags. "
-    "Can this message be considered a genuine short bio?"
-)
-BIO_VALID_TRUE_DESC = (
-    "A genuine short bio or self-introduction in Russian relevant to a "
-    "human (or IT developer/conference organizer), e.g., "
-    "'я разработчик с 10 лет опыта, люблю Rust и open source'."
-)
-BIO_VALID_FALSE_DESC = (
-    "Spam, advertisement, investment/crypto/earnings pitch (e.g., "
-    "'я инвестор со стажем, могу дать информацию, ищу партнеров'), "
-    "Farsi or non-Russian text, base64-encoded text, or meaningless filler "
-    "that is not a self-introduction."
-)
-
-MESSAGE_SPAM_INSTRUCTIONS = (
-    "You are a spam-fighting moderator for a Russian-speaking software "
-    "development community chat (VLDC), checking one of a newly joined "
-    "user's first 5 messages. The input may contain text, an attached image "
-    "(such as a flyer, banner, QR code, or promotional graphic), or both. "
-    "Inspect both text and image content for spam or unsolicited advertising. "
-    "IMPORTANT EXEMPTION: announcements, invitations, or posters/advertising "
-    "for FREE IT, software development, or tech conferences, hackathons, or "
-    "developer meetups (e.g., IT evangelists or community organizers "
-    "promoting a free conference or meetup) are ALLOWED and MUST NOT be "
-    "classified as spam. Normal developer discussions, questions, greetings, "
-    "jokes, developer memes, code/error screenshots, architecture diagrams, "
-    "and open-source/article links are also allowed. "
-    "Classify as spam: crypto/trading/investment/passive-income schemes, "
-    "betting/gambling, adult/dating content, shady earnings/remote-work "
-    "offers (e.g., 'подработка', 'доход в день', 'пишите в ЛС'), paid "
-    "course or unrelated commercial ads, channel promotion spam, "
-    "phishing/scam links or QR codes, Farsi spam, or base64-encoded spam. "
-    "Is this message spam?"
-)
-MESSAGE_SPAM_TRUE_DESC = (
-    "Spam, scam, phishing, crypto/investment/earnings pitch, unsolicited "
-    "commercial advertisement, promotional flyer/banner/QR code, paid course "
-    "promo, channel promotion spam, adult/gambling content, or shady income "
-    "offers in text or image."
-)
-MESSAGE_SPAM_FALSE_DESC = (
-    "Normal chat message, technical/IT discussion, question, code/error "
-    "screenshot, developer meme, open-source or article share, or "
-    "announcement/poster of a free IT/tech conference, developer meetup, or "
-    "hackathon."
-)
 
 logger = logging.getLogger(__name__)
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
@@ -184,17 +124,14 @@ genai_client = (
 )
 GEMINI_ENABLED = bool(GEMINI_API_KEY)
 
+_recent_joins: Dict[Tuple[int, int], float] = {}
+
 
 def _clear_quarantine(_: App) -> None:
     sqlite_db.delete_all_quarantine_users()
-    sqlite_db.delete_all_monitored_users()
 
 
 mode = Mode(mode_name="towel_mode", default=True, off_callback=_clear_quarantine)
-
-
-def _is_time_gone(user: Dict[str, Any]) -> bool:
-    return user["datetime"] < datetime.now()
 
 
 async def _get_bot_user_id(context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -217,12 +154,33 @@ async def _safe_delete_message(
 
 async def _delete_user_rel_messages(
     chat_id: int, user_id: int, context: ContextTypes.DEFAULT_TYPE
-):
+) -> None:
     user = sqlite_db.find_quarantine_user(user_id=user_id)
     if user is None:
         return
     for msg_id in user["rel_messages"]:
         await _safe_delete_message(chat_id, msg_id, context)
+
+
+async def _restrict_quarantined_user(
+    chat_id: int, user_id: int, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    try:
+        until = datetime.now() + timedelta(minutes=QUARANTINE_TIME)
+        await context.bot.restrict_chat_member(
+            chat_id, user_id, QUARANTINE_PERMISSIONS, until_date=until
+        )
+    except TelegramError as err:
+        logger.info("can't restrict quarantined user %s: %s", user_id, err)
+
+
+async def _unrestrict_member(
+    chat_id: int, user_id: int, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    try:
+        await context.bot.restrict_chat_member(chat_id, user_id, MEMBER_PERMISSIONS)
+    except TelegramError as err:
+        logger.info("can't unrestrict user %s: %s", user_id, err)
 
 
 async def _evaluate_noul_decision(
@@ -267,24 +225,6 @@ async def _evaluate_noul_decision(
     return answer.noul, answer.confidence
 
 
-def _is_intermittent_ban_error(err: TelegramError) -> bool:
-    # BadRequest and Forbidden subclass NetworkError in python-telegram-bot
-    if isinstance(err, (BadRequest, Forbidden)):
-        return False
-    return isinstance(err, (RetryAfter, TimedOut, NetworkError))
-
-
-def _get_ban_retry_delay(err: TelegramError, attempt: int) -> float:
-    if isinstance(err, RetryAfter):
-        raw_delay = (
-            err.retry_after.total_seconds()
-            if isinstance(err.retry_after, timedelta)
-            else float(err.retry_after)
-        )
-        return max(0.0, min(raw_delay, BAN_RETRY_MAX_DELAY))
-    return min(BAN_RETRY_BASE_DELAY * (2**attempt), BAN_RETRY_MAX_DELAY)
-
-
 async def _ban_user_with_retries(
     chat_id: int, user: User, context: ContextTypes.DEFAULT_TYPE
 ) -> Tuple[bool, Optional[TelegramError], int]:
@@ -293,9 +233,9 @@ async def _ban_user_with_retries(
             await context.bot.ban_chat_member(chat_id, user.id)
             return True, None, attempt
         except TelegramError as err:
-            if not _is_intermittent_ban_error(err) or attempt == BAN_MAX_RETRIES:
+            if not is_intermittent_ban_error(err) or attempt == BAN_MAX_RETRIES:
                 return False, err, attempt
-            delay = _get_ban_retry_delay(err, attempt)
+            delay = get_ban_retry_delay(err, attempt)
             logger.warning(
                 "Intermittent error banning user %s (%s) (retry %d/%d in %.1fs): %s",
                 user.id,
@@ -339,59 +279,6 @@ async def _notify_ban_failure(
         )
 
 
-async def _download_image_bytes(
-    file_obj: Any, file_id: str, mime_type: SupportedImageMimeType
-) -> Optional[ImageAttachment]:
-    try:
-        tg_file = await file_obj.get_file()
-        data = bytes(await tg_file.download_as_bytearray())
-    except TelegramError as err:
-        logger.warning("failed to download image attachment %s: %s", file_id, err)
-        return None
-    if not data or len(data) > MAX_IMAGE_BYTES:
-        logger.warning(
-            "ignoring empty or oversized image attachment %s (%d bytes)",
-            file_id,
-            len(data),
-        )
-        return None
-    return ImageAttachment(data=data, mime_type=mime_type, file_id=file_id)
-
-
-async def _extract_message_image(message: Message) -> Optional[ImageAttachment]:
-    if message.photo:
-        candidates = [p for p in message.photo if (p.file_size or 0) <= MAX_IMAGE_BYTES]
-        if not candidates:
-            logger.warning("skipping oversized photo in message %s", message.message_id)
-            return None
-        largest = max(candidates, key=lambda p: p.file_size or 0)
-        return await _download_image_bytes(largest, largest.file_id, "image/jpeg")
-
-    if message.document is not None and message.document.mime_type:
-        mime_type = SUPPORTED_IMAGE_MIME_TYPES.get(message.document.mime_type.lower())
-        if (
-            mime_type is not None
-            and (message.document.file_size or 0) <= MAX_IMAGE_BYTES
-        ):
-            return await _download_image_bytes(
-                message.document, message.document.file_id, mime_type
-            )
-    return None
-
-
-def _format_monitored_content_summary(
-    text: str, image: Optional[ImageAttachment]
-) -> str:
-    parts: list[str] = []
-    if text:
-        parts.append(text)
-    if image is not None:
-        parts.append(
-            f"[image mime={image.mime_type} file_id={image.file_id} bytes={len(image.data)}]"
-        )
-    return " ".join(parts)
-
-
 async def _get_user_bio(
     user_id: int, context: ContextTypes.DEFAULT_TYPE
 ) -> Optional[str]:
@@ -401,17 +288,6 @@ async def _get_user_bio(
         logger.debug("failed to fetch user bio for %s: %s", user_id, err)
         return None
     return chat_info.bio
-
-
-def _format_user_profile(user: User, bio: Optional[str]) -> str:
-    parts: list[str] = []
-    if user.full_name:
-        parts.append(f"Name: {user.full_name}")
-    if user.username:
-        parts.append(f"Username: @{user.username}")
-    if bio:
-        parts.append(f"Bio: {bio}")
-    return "\n".join(parts)
 
 
 async def is_profile_spam(profile_text: str) -> Tuple[bool, Optional[float]]:
@@ -479,7 +355,17 @@ def add_towel_mode(app: App, handlers_group: int):
         group=handlers_group,
     )
 
-    # check for reply, remove quarantine messages, or monitor first 5 messages
+    # catch silent joins without a NEW_CHAT_MEMBERS service message
+    app.add_handler(
+        ChatMemberHandler(
+            catch_chat_member,
+            ChatMemberHandler.CHAT_MEMBER,
+            block=False,
+        ),
+        group=handlers_group,
+    )
+
+    # check for reply, remove quarantine messages, or monitor messages
     app.add_handler(
         MessageHandler(
             filters.ChatType.GROUPS & ~filters.StatusUpdate.ALL,
@@ -507,10 +393,29 @@ def add_towel_mode(app: App, handlers_group: int):
         logger.warning("CHAT_ID is empty; towel_mode ban job is disabled")
 
 
+def _claim_join_slot(chat_id: int, user_id: int) -> bool:
+    now = time.monotonic()
+    expired = [
+        key for key, ts in _recent_joins.items() if now - ts >= JOIN_DEDUP_TTL_SECONDS
+    ]
+    for key in expired:
+        _recent_joins.pop(key, None)
+
+    slot = (chat_id, user_id)
+    if slot in _recent_joins:
+        return False
+    _recent_joins[slot] = now
+    return True
+
+
 async def quarantine_user(user: User, chat_id: int, context: ContextTypes.DEFAULT_TYPE):
     logger.info("put %s in quarantine", user)
     sqlite_db.delete_monitored_user(user.id)
     sqlite_db.add_quarantine_user(user.id, QUARANTINE_TIME)
+
+    bot_user_id = await _get_bot_user_id(context)
+    if user.id != bot_user_id:
+        await _restrict_quarantined_user(chat_id, user.id, context)
 
     markup = InlineKeyboardMarkup(
         [[InlineKeyboardButton(choice(I_AM_BOT), callback_data=MAGIC_NUMBER)]]
@@ -535,7 +440,6 @@ async def quarantine_user(user: User, chat_id: int, context: ContextTypes.DEFAUL
         message_id,
     )
 
-    bot_user_id = await _get_bot_user_id(context)
     if user.id == bot_user_id:
         message_id = (
             await context.bot.send_message(
@@ -553,41 +457,83 @@ async def quarantine_user(user: User, chat_id: int, context: ContextTypes.DEFAUL
         )
 
 
+async def _process_new_user(
+    user: User, chat_id: int, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    bot_user_id = await _get_bot_user_id(context)
+    if user.id == bot_user_id:
+        await quarantine_user(user, chat_id, context)
+        return
+
+    if not _claim_join_slot(chat_id, user.id):
+        logger.debug(
+            "Skipping duplicate join event for user %s in chat %s", user.id, chat_id
+        )
+        return
+
+    # Quarantine immediately before async API calls so rapid post-join messages are caught.
+    sqlite_db.delete_monitored_user(user.id)
+    sqlite_db.delete_seen_user(user.id)
+    if not sqlite_db.add_quarantine_user(user.id, QUARANTINE_TIME):
+        logger.debug("User %s already in quarantine", user.id)
+        return
+
+    bio = await _get_user_bio(user.id, context)
+    profile_text = format_user_profile(user, bio)
+    spam, prob = await is_profile_spam(profile_text)
+    if spam:
+        sqlite_db.delete_quarantine_user(user.id)
+        banned, last_err, retries = await _ban_user_with_retries(chat_id, user, context)
+        if banned:
+            logger.warning(
+                "Banned new user %s (%s) for spam profile (prob=%s): %s",
+                user.id,
+                user.name,
+                prob,
+                profile_text,
+            )
+        else:
+            logger.error(
+                "Failed to ban spam profile user %s (%s) after %d retries (%s): %s",
+                user.id,
+                user.name,
+                retries,
+                profile_text,
+                last_err,
+            )
+            sqlite_db.add_monitored_user(user.id, MONITORED_MESSAGES_COUNT)
+            await _notify_ban_failure(chat_id, user, last_err, retries, context)
+        return
+
+    await quarantine_user(user, chat_id, context)
+
+
 async def catch_new_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.message is None or update.effective_chat is None:
         return
     chat_id = update.effective_chat.id
-    bot_user_id = await _get_bot_user_id(context)
     for user in update.message.new_chat_members:
-        if user.id != bot_user_id:
-            bio = await _get_user_bio(user.id, context)
-            profile_text = _format_user_profile(user, bio)
-            spam, prob = await is_profile_spam(profile_text)
-            if spam:
-                banned, last_err, retries = await _ban_user_with_retries(
-                    chat_id, user, context
-                )
-                if banned:
-                    logger.warning(
-                        "Banned new user %s (%s) for spam profile (prob=%s): %s",
-                        user.id,
-                        user.name,
-                        prob,
-                        profile_text,
-                    )
-                else:
-                    logger.error(
-                        "Failed to ban spam profile user %s (%s) after %d retries (%s): %s",
-                        user.id,
-                        user.name,
-                        retries,
-                        profile_text,
-                        last_err,
-                    )
-                    sqlite_db.add_monitored_user(user.id, MONITORED_MESSAGES_COUNT)
-                    await _notify_ban_failure(chat_id, user, last_err, retries, context)
-                continue
-        await quarantine_user(user, chat_id, context)
+        await _process_new_user(user, chat_id, context)
+
+
+async def catch_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_member = update.chat_member
+    chat = update.effective_chat
+    if chat_member is None or chat is None:
+        return
+    if chat.type not in {ChatType.GROUP, ChatType.SUPERGROUP}:
+        return
+    if not is_member_join(chat_member.old_chat_member, chat_member.new_chat_member):
+        return
+
+    user = chat_member.new_chat_member.user
+    logger.info(
+        "Detected member join via chat_member update: %s (%s) in chat %s",
+        user.id,
+        user.name,
+        chat.id,
+    )
+    await _process_new_user(user, chat.id, context)
 
 
 async def _handle_quarantine_message(
@@ -608,11 +554,17 @@ async def _handle_quarantine_message(
         and reply_to.from_user.id == bot_user_id
     )
     if not is_reply_to_bot:
+        logger.info(
+            "Deleted non-reply message %s from quarantined user %s (%s)",
+            message.message_id,
+            user_id,
+            effective_user.name,
+        )
         await _safe_delete_message(chat.id, message.message_id, context)
         return
 
-    text = message.text or message.caption or ""
-    if len(text.strip()) < MIN_INTRO_LENGTH:
+    raw_text = (message.text or message.caption or "").strip()
+    if len(raw_text) < MIN_INTRO_LENGTH:
         await _safe_delete_message(chat.id, message.message_id, context)
         feedback_msg = await context.bot.send_message(
             chat.id,
@@ -622,18 +574,36 @@ async def _handle_quarantine_message(
         sqlite_db.add_quarantine_rel_message(user_id, feedback_msg.message_id)
         return
 
-    if await is_worthy(text):
+    inspect_text = extract_message_text(message)
+    verdict = await _check_bio_worthiness(inspect_text)
+    if verdict is True:
         await _delete_user_rel_messages(chat.id, user_id, context)
         sqlite_db.delete_quarantine_user(user_id=cast(int, user["_id"]))
+        await _unrestrict_member(chat.id, user_id, context)
         sqlite_db.add_monitored_user(user_id, MONITORED_MESSAGES_COUNT)
+        logger.info(
+            "User %s (%s) passed bio check and moved to monitoring",
+            user_id,
+            effective_user.name,
+        )
         await message.reply_text("Добро пожаловать в VLDC!")
+        return
+
+    if verdict is None:
+        await _safe_delete_message(chat.id, message.message_id, context)
+        feedback_msg = await context.bot.send_message(
+            chat.id,
+            f"{effective_user.name}, не удалось проверить ответ из-за временной "
+            "ошибки, попробуй ответить ещё раз через минуту.",
+        )
+        sqlite_db.add_quarantine_rel_message(user_id, feedback_msg.message_id)
         return
 
     logger.info(
         "Challenge reply from user %s (%s) failed bio validation: %s",
         user_id,
         effective_user.name,
-        text,
+        inspect_text,
     )
     await _safe_delete_message(chat.id, message.message_id, context)
 
@@ -647,14 +617,20 @@ async def _handle_monitored_message(
     if effective_user is None or message is None or chat is None:
         return
 
-    text = (message.text or message.caption or "").strip()
-    image = await _extract_message_image(message)
+    text = extract_message_text(message)
+    image = await extract_message_image(message)
     if not text and image is None:
+        logger.info(
+            "Skipping monitored message %s from user %s (%s): no inspectable content",
+            message.message_id,
+            effective_user.id,
+            effective_user.name,
+        )
         return
 
     spam, prob = await is_message_spam(text, image=image)
     if spam:
-        content_summary = _format_monitored_content_summary(text, image)
+        content_summary = format_monitored_content_summary(text, image)
         await _safe_delete_message(chat.id, message.message_id, context)
         banned, last_err, retries = await _ban_user_with_retries(
             chat.id, effective_user, context
@@ -692,34 +668,132 @@ async def _handle_monitored_message(
         return
 
     if update.edited_message is None:
-        remaining = sqlite_db.decrement_monitored_user(effective_user.id)
-        logger.debug(
-            "User %s (%s) clean message; remaining monitored messages: %d",
+        remaining = sqlite_db.decrement_monitored_user(
+            effective_user.id, min_age=MONITORED_MIN_DURATION
+        )
+        logger.info(
+            "Monitored message clean for user %s (%s) (prob=%.3f, remaining=%d)",
             effective_user.id,
             effective_user.name,
+            prob,
             remaining,
+        )
+    else:
+        logger.info(
+            "Edited monitored message clean for user %s (%s) (prob=%.3f)",
+            effective_user.id,
+            effective_user.name,
+            prob,
         )
 
 
+async def _handle_sender_chat_message(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, sender_chat: Chat
+) -> None:
+    message = update.effective_message
+    chat = update.effective_chat
+    if message is None or chat is None:
+        return
+
+    body_text = extract_message_text(message)
+    header_parts: list[str] = []
+    if getattr(sender_chat, "title", None):
+        header_parts.append(f"Channel: {sender_chat.title}")
+    if getattr(sender_chat, "username", None):
+        header_parts.append(f"Channel username: @{sender_chat.username}")
+    if body_text:
+        header_parts.append(body_text)
+    combined_text = "\n".join(header_parts)
+    image = await extract_message_image(message)
+    if not combined_text and image is None:
+        return
+
+    spam, prob = await is_message_spam(combined_text, image=image)
+    if spam:
+        content_summary = format_monitored_content_summary(combined_text, image)
+        await _safe_delete_message(chat.id, message.message_id, context)
+        try:
+            await context.bot.ban_chat_sender_chat(chat.id, sender_chat.id)
+        except TelegramError as err:
+            logger.error(
+                "Failed to ban sender_chat %s (%s) in chat %s: %s",
+                sender_chat.id,
+                getattr(sender_chat, "title", None),
+                chat.id,
+                err,
+            )
+        logger.warning(
+            "Banned external sender_chat %s (%s) for spam (prob=%s): %s",
+            sender_chat.id,
+            getattr(sender_chat, "title", None),
+            prob,
+            content_summary,
+        )
+        return
+
+    logger.info(
+        "External channel message %s from %s (%s) clean (prob=%s)",
+        message.message_id,
+        sender_chat.id,
+        getattr(sender_chat, "title", None),
+        prob,
+    )
+
+
+async def _handle_unseen_user(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, effective_user: User
+) -> None:
+    user_id = effective_user.id
+    if user_id == await _get_bot_user_id(context):
+        return
+    if sqlite_db.is_user_seen(user_id):
+        return
+    if sqlite_db.is_user_trusted(user_id) or await is_admin(update, context):
+        sqlite_db.mark_seen_user(user_id)
+        return
+
+    logger.info(
+        "Unseen user %s (%s) sent a message; enrolling in monitoring",
+        user_id,
+        effective_user.name,
+    )
+    sqlite_db.add_monitored_user(user_id, MONITORED_MESSAGES_COUNT)
+    await _handle_monitored_message(update, context)
+
+
 async def catch_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user is None:
+    message = update.effective_message
+    chat = update.effective_chat
+    if message is None or chat is None:
         return
-    if update.effective_message is None:
+
+    sender_chat = getattr(message, "sender_chat", None)
+    if sender_chat is not None:
+        linked_chat_id = context.bot_data.get("linked_chat_id")
+        is_own_or_linked = (
+            sender_chat.id == chat.id
+            or bool(getattr(message, "is_automatic_forward", False))
+            or (linked_chat_id is not None and sender_chat.id == linked_chat_id)
+        )
+        if not is_own_or_linked:
+            await _handle_sender_chat_message(update, context, sender_chat)
         return
-    if update.effective_chat is None:
+
+    effective_user = update.effective_user
+    if effective_user is None:
         return
-    user_id = update.effective_user.id
+    user_id = effective_user.id
 
     quarantine_entry = sqlite_db.find_quarantine_user(user_id)
     if quarantine_entry is not None:
         await _handle_quarantine_message(update, context, quarantine_entry)
-        return
-
-    if sqlite_db.find_monitored_user(user_id) is not None:
+    elif sqlite_db.find_monitored_user(user_id) is not None:
         await _handle_monitored_message(update, context)
+    else:
+        await _handle_unseen_user(update, context, effective_user)
 
 
-def _openai_bio_fallback(text: str) -> bool:
+def _openai_bio_fallback(text: str) -> Optional[bool]:
     prompt = """You are a spam-fighting bot, guarding software development related chat room from bad actors and advertisement.
 All users entering the chat are required to reply to the bot's message with a short bio in Russian.
 Sometimes bots can be tricky and answer with bio that is also a spam.
@@ -741,15 +815,10 @@ Answer with a single word: spam or legit."""
         return "spam" not in verdict
     except Exception as exc:  # pylint: disable=broad-except
         logger.warning("openai spam check failed: %s", exc)
-        return True
+        return None
 
 
-async def is_worthy(text: str) -> bool:
-    """check if reply is a valid bio as requested"""
-    # backdoor for testing
-    if text.lower().find("i love vldc") != -1:
-        return True
-
+async def _check_bio_worthiness(text: str) -> Optional[bool]:
     if len(text.strip()) < MIN_INTRO_LENGTH:
         return False
 
@@ -775,10 +844,17 @@ async def is_worthy(text: str) -> bool:
         return prob >= BIO_VALID_THRESHOLD
 
     if OPENAI_ENABLED:
-        return _openai_bio_fallback(text)
+        openai_verdict = _openai_bio_fallback(text)
+        if openai_verdict is not None:
+            return openai_verdict
 
-    logger.warning("all AI providers failed; allowing user in")
-    return True
+    logger.warning("all AI providers failed; keeping user in quarantine")
+    return None
+
+
+async def is_worthy(text: str) -> bool:
+    """check if reply is a valid bio as requested"""
+    return bool(await _check_bio_worthiness(text))
 
 
 async def quarantine_filter(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -802,13 +878,58 @@ async def i_am_a_bot_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if user is None or query is None:
         return
 
-    if query.data == MAGIC_NUMBER:
-        if sqlite_db.find_quarantine_user(user.id) is not None:
-            msg = f"{user.name}, попробуй прочитать сообщение от бота внимательней :3"
-        else:
-            msg = f"Любопытство сгубило кошку, {user.name} :3"
+    if query.data != MAGIC_NUMBER:
+        return
 
+    if sqlite_db.find_quarantine_user(user.id) is not None:
+        msg = f"{user.name}, кнопка же говорила НЕ нажимать :3"
         await context.bot.answer_callback_query(query.id, msg, show_alert=True)
+        chat = update.effective_chat
+        if chat is None:
+            return
+        banned, last_err, retries = await _ban_user_with_retries(chat.id, user, context)
+        if banned:
+            await _delete_user_rel_messages(chat.id, user.id, context)
+            sqlite_db.delete_quarantine_user(user.id)
+            logger.warning(
+                "Banned quarantined user %s (%s) for clicking trap button",
+                user.id,
+                user.name,
+            )
+        else:
+            logger.error(
+                "Failed to ban trap-button user %s (%s) after %d retries: %s",
+                user.id,
+                user.name,
+                retries,
+                last_err,
+            )
+        return
+
+    msg = f"Любопытство сгубило кошку, {user.name} :3"
+    await context.bot.answer_callback_query(query.id, msg, show_alert=True)
+
+
+async def _resolve_group_chat_id(
+    group_chat_id: int | str, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    cached = context.bot_data.get("group_chat_id_resolved")
+    if isinstance(cached, int):
+        return cached
+    if isinstance(group_chat_id, int):
+        context.bot_data["group_chat_id_resolved"] = group_chat_id
+        return group_chat_id
+    stripped = group_chat_id.strip()
+    if stripped.lstrip("-").isdigit():
+        resolved = int(stripped)
+        context.bot_data["group_chat_id_resolved"] = resolved
+        return resolved
+    chat_info = await context.bot.get_chat(chat_id=group_chat_id)
+    context.bot_data["group_chat_id_resolved"] = chat_info.id
+    linked_chat_id = getattr(chat_info, "linked_chat_id", None)
+    if isinstance(linked_chat_id, int):
+        context.bot_data["linked_chat_id"] = linked_chat_id
+    return chat_info.id
 
 
 async def ban_user(context: ContextTypes.DEFAULT_TYPE):
@@ -829,19 +950,22 @@ async def ban_user(context: ContextTypes.DEFAULT_TYPE):
         logger.warning("CHAT_ID is empty; skipping ban_user job")
         return
 
-    chat_id = (await context.bot.get_chat(chat_id=group_chat_id)).id
+    expired = [u for u in sqlite_db.find_all_quarantine_users() if is_time_gone(u)]
+    if not expired:
+        return
+
+    chat_id = await _resolve_group_chat_id(group_chat_id, context)
     logger.debug("get chat.id: %s", chat_id)
 
-    for user in sqlite_db.find_all_quarantine_users():
-        if _is_time_gone(user):
-            user_id = int(user["_id"])
-            try:
-                await context.bot.ban_chat_member(chat_id, user_id)
-                await _delete_user_rel_messages(chat_id, user_id, context)
-            except BadRequest as err:
-                logger.error("can't ban user %s, because of: %s", user, err)
-                continue
+    for user in expired:
+        user_id = int(user["_id"])
+        try:
+            await context.bot.ban_chat_member(chat_id, user_id)
+            await _delete_user_rel_messages(chat_id, user_id, context)
+        except TelegramError as err:
+            logger.error("can't ban user %s, because of: %s", user, err)
+            continue
 
-            sqlite_db.delete_quarantine_user(user_id)
+        sqlite_db.delete_quarantine_user(user_id)
 
-            logger.info("user banned: %s", user)
+        logger.info("user banned: %s", user)
