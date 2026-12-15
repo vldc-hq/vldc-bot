@@ -2,6 +2,7 @@ import base64
 import os
 import shutil
 import tempfile
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, Optional, cast
 from unittest import IsolatedAsyncioTestCase
@@ -34,8 +35,10 @@ def _make_decision_response(
 def _make_bot(bot_id: int = 999, bio: Optional[str] = None) -> MagicMock:
     bot = MagicMock()
     bot.get_me = AsyncMock(return_value=User(id=bot_id, first_name="Nyan", is_bot=True))
-    bot.get_chat = AsyncMock(return_value=SimpleNamespace(bio=bio))
+    bot.get_chat = AsyncMock(return_value=SimpleNamespace(id=-100, bio=bio))
+    bot.get_chat_member = AsyncMock(return_value=SimpleNamespace(status="member"))
     bot.ban_chat_member = AsyncMock()
+    bot.restrict_chat_member = AsyncMock()
     bot.delete_message = AsyncMock()
     msg_counter = 1000
 
@@ -131,6 +134,11 @@ class _BaseTowelModeTest(IsolatedAsyncioTestCase):
         self.client_patcher.start()
         self.gemini_patcher.start()
         self.openai_patcher.start()
+        chat_patcher = patch("utils.towel_tg.get_group_chat_id", return_value=None)
+        chat_patcher.start()
+        self.addCleanup(chat_patcher.stop)
+        towel_mode._recent_joins.clear()  # pylint: disable=protected-access  # pyright: ignore[reportPrivateUsage]
+        towel_mode._user_locks.clear()  # pylint: disable=protected-access  # pyright: ignore[reportPrivateUsage]
 
     def tearDown(self):
         self.openai_patcher.stop()
@@ -387,7 +395,7 @@ class TowelModeMonitoringTest(_BaseTowelModeTest):
             "is_spam", 0.1
         )
         user = User(id=301, first_name="Evangelist", is_bot=False)
-        self.db.add_monitored_user(301, remaining_messages=5)
+        self.db.add_monitored_user(301, 5, datetime.now() - timedelta(hours=25))
         bot = _make_bot()
         context = _make_context(bot)
 
@@ -792,11 +800,9 @@ class TowelModeImageMonitoringTest(_BaseTowelModeTest):
             await towel_mode.catch_reply(update, context)
 
         self.mock_decisions_create.assert_awaited_once()
-        self.assertIsNotNone(self.mock_decisions_create.await_args)
         if self.mock_decisions_create.await_args is not None:
-            sent_input = self.mock_decisions_create.await_args.kwargs["input"]
             self.assertEqual(
-                sent_input,
+                self.mock_decisions_create.await_args.kwargs["input"],
                 [
                     {
                         "type": "image",
