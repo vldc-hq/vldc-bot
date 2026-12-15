@@ -5,7 +5,8 @@ from http import HTTPStatus
 from typing import Any
 
 import requests
-from telegram import Update, Bot
+from telegram import Update, Bot, ChatPermissions
+from telegram.error import TelegramError
 from telegram.ext import ContextTypes
 
 from config import get_group_chat_id, get_aoc_session
@@ -36,6 +37,13 @@ STALE_COOKIE_ALERT_MESSAGE = (
     "⚠️ Advent of Code session cookie is stale or invalid. "
     "Please update AOC_SESSION!"
 )
+
+# AoC leaderboard name (lowercase) -> Telegram user id.
+# Being the first to solve a day earns shame and a mute instead of praise.
+AI_CHEATERS: dict[str, int] = {
+    "amadest": 209108399,
+}
+AI_CHEATER_MUTE_DURATION = timedelta(days=1)
 
 _last_stale_cookie_alert_at: datetime | None = None
 
@@ -188,7 +196,8 @@ async def process_aoc_update(
     # It is okay for a first mode run, just store this one
     db.update_aoc_data(data)
 
-    current_day = int(aoc_day_from_datetime(now or _now_utc())) + 1
+    now = now or _now_utc()
+    current_day = int(aoc_day_from_datetime(now)) + 1
     logger.info("Current AOC day is %d", current_day)
 
     day_solved_by = calculate_solved_by(cached_data.get("members", {}), current_day)
@@ -212,22 +221,48 @@ async def process_aoc_update(
         logger.info(first_one)
         if first_one is not None:
             member = data["members"][first_one[0]]
-            max_delta = max(
-                aoc_time_since_day_start(first_one[1][0]),
-                aoc_time_since_day_start(first_one[1][1]),
-            )
-
-            message = (
-                f"Wow! @{member['name']} just solves Day {current_day}"
-                f" problem in {str(max_delta)}, gaining {member['stars']} ⭐️!"
-                " Gut Gemacht! 🔥🔥🔥"
+            cheater_tg_id = AI_CHEATERS.get(str(member.get("name") or "").lower())
+            message = _first_solver_message(
+                member, current_day, first_one[1], cheater_tg_id is not None
             )
 
             group_chat_id = get_group_chat_id()
             if group_chat_id:
                 await bot.send_message(group_chat_id, message)
+                if cheater_tg_id is not None:
+                    await _mute_ai_cheater(bot, group_chat_id, cheater_tg_id, now)
             else:
                 logger.warning("CHAT_ID is empty; skipping AOC notification")
+
+
+def _first_solver_message(
+    member: dict[str, Any],
+    current_day: int,
+    solved_at: list[datetime],
+    is_ai_cheater: bool,
+) -> str:
+    if is_ai_cheater:
+        return (
+            "Fuuuuuu!!! 🦀🦀🦀🦀 We don't respect AI cheaters here!!!!"
+            f" @{member['name']}"
+        )
+    max_delta = max(aoc_time_since_day_start(ts) for ts in solved_at)
+    return (
+        f"Wow! @{member['name']} just solves Day {current_day}"
+        f" problem in {str(max_delta)}, gaining {member['stars']} ⭐️!"
+        " Gut Gemacht! 🔥🔥🔥"
+    )
+
+
+async def _mute_ai_cheater(bot: Bot, chat_id: str, user_id: int, now: datetime) -> None:
+    until = now + AI_CHEATER_MUTE_DURATION
+    try:
+        await bot.restrict_chat_member(
+            chat_id, user_id, ChatPermissions.no_permissions(), until_date=until
+        )
+        logger.info("AI cheater %d muted until %s", user_id, until)
+    except TelegramError as err:
+        logger.error("can't mute AI cheater %d: %s", user_id, err)
 
 
 async def _notify_stale_cookie(bot: Bot, now: datetime) -> None:
