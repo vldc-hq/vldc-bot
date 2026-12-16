@@ -4,7 +4,7 @@ from typing import Any, Optional, Tuple
 import openai
 from google.genai import decisions as genai_decisions
 
-DECISION_MODEL = "gemini-decision-1"
+DECISION_MODEL = "gemini-decision-2"
 
 OPENAI_BIO_PROMPT = """You are a spam-fighting bot, guarding software development related chat room from bad actors and advertisement.
 All users entering the chat are required to reply to the bot's message with a short bio in Russian.
