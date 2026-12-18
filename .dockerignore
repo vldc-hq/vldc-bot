@@ -4,6 +4,7 @@
 !pyproject.toml
 !uv.lock
 !fonts/*
+!audio/*
 !bot/*
 !words.txt
 !pirozhki.txt
